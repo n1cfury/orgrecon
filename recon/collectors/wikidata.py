@@ -8,19 +8,15 @@ from __future__ import annotations
 
 import calendar
 import re
-import sys
-import time
 from datetime import datetime, timezone
 from typing import Any
 
 import requests
 
-from recon import __version__
-from recon.collectors import CollectorError
+from recon.http import get_json, user_agent, warn_no_contact
 from recon.normalize import url_variants
 
 ENDPOINT = "https://query.wikidata.org/sparql"
-TIMEOUT = 15
 SOURCE_NAME = "Wikidata"
 
 _QID_RE = re.compile(r"^Q[1-9][0-9]*$")
@@ -67,6 +63,44 @@ WHERE {
 LIMIT 10000
 """
 
+# Dated/numeric facts for ONE item. UNION (not OPTIONAL) so each statement
+# is its own row and nothing multiplies.
+FACTS_QUERY = """
+SELECT ?kind ?value ?unit ?date ?exchange ?exchangeLabel ?ticker WHERE {
+  VALUES ?item { wd:%(qid)s }
+  {
+    ?item p:P414 ?st . ?st ps:P414 ?exchange ; wikibase:rank ?rank .
+    OPTIONAL { ?st pq:P249 ?ticker . }
+    FILTER NOT EXISTS { ?st pq:P582 ?delisted . }
+    BIND("listing" AS ?kind)
+  } UNION {
+    ?item wdt:P5531 ?value . BIND("cik" AS ?kind)
+  } UNION {
+    ?item p:P1128 ?st . ?st psv:P1128/wikibase:quantityAmount ?value ; wikibase:rank ?rank .
+    OPTIONAL { ?st pq:P585 ?date . }
+    BIND("employees" AS ?kind)
+  } UNION {
+    ?item p:P2139 ?st . ?st psv:P2139 ?qv ; wikibase:rank ?rank .
+    ?qv wikibase:quantityAmount ?value ; wikibase:quantityUnit ?unit .
+    OPTIONAL { ?st pq:P585 ?date . }
+    BIND("revenue" AS ?kind)
+  } UNION {
+    ?item p:P3362 ?st . ?st psv:P3362 ?qv ; wikibase:rank ?rank .
+    ?qv wikibase:quantityAmount ?value ; wikibase:quantityUnit ?unit .
+    OPTIONAL { ?st pq:P585 ?date . }
+    BIND("operating_income" AS ?kind)
+  }
+  FILTER(!BOUND(?rank) || ?rank != wikibase:DeprecatedRank)
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+}
+"""
+
+# Common currency items -> ISO code. Anything else falls back to None.
+_CURRENCIES = {"Q4917": "USD", "Q4916": "EUR", "Q25224": "GBP", "Q8146": "JPY",
+               "Q1104069": "CAD", "Q259502": "AUD", "Q25344": "CHF", "Q39099": "CNY",
+               "Q80524": "INR", "Q202040": "KRW", "Q122922": "SEK", "Q132643": "NOK",
+               "Q25417": "DKK", "Q208526": "TWD", "Q31015": "HKD", "Q173117": "BRL"}
+
 # Field name in the SPARQL row -> grouping key.
 _MULTI = {
     "type": "instance_of",
@@ -82,56 +116,29 @@ def build_query(domain: str) -> str:
     return QUERY_TEMPLATE % {"values": values}
 
 
-def user_agent(contact: str | None) -> str:
-    if contact:
-        return f"company-recon/{__version__} (OSINT company lookup; contact: {contact}) python-requests/{requests.__version__}"
-    return f"company-recon/{__version__} (OSINT company lookup; no contact configured) python-requests/{requests.__version__}"
+def build_facts_query(qid: str) -> str:
+    if not _QID_RE.match(qid):
+        raise ValueError(f"bad QID: {qid!r}")
+    return FACTS_QUERY % {"qid": qid}
 
 
 def collect(domain: str, contact: str | None = None,
             session: requests.Session | None = None) -> dict[str, Any]:
-    if not contact:
-        print("warning: no contact set (RECON_CONTACT or --contact); using a generic "
-              "User-Agent. Wikimedia asks for contact info and may throttle you.",
-              file=sys.stderr)
-    data = _fetch(build_query(domain), user_agent(contact), session or requests.Session())
-    return parse_response(domain, data)
+    """Find the company by domain, then pull dated facts for the best match."""
+    warn_no_contact(contact)
+    session = session or requests.Session()
+    ua = user_agent(contact)
+    result = parse_response(domain, _fetch(build_query(domain), ua, session))
+    if result["found"]:
+        facts_data = _fetch(build_facts_query(result["record"]["id"]), ua, session)
+        result["record"]["facts"] = parse_facts(facts_data)
+    return result
 
 
 def _fetch(query: str, ua: str, session: requests.Session) -> dict:
-    headers = {"User-Agent": ua, "Accept": "application/sparql-results+json"}
-    params = {"query": query, "format": "json"}
-    last_err = "unknown error"
-    for attempt in range(2):  # initial try + one retry
-        try:
-            resp = session.get(ENDPOINT, params=params, headers=headers, timeout=TIMEOUT)
-        except (requests.Timeout, requests.ConnectionError) as exc:
-            # str(exc) embeds the full query URL; keep the message readable
-            last_err = f"{type(exc).__name__} connecting to query.wikidata.org"
-            if attempt == 0:
-                time.sleep(2)
-                continue
-            break
-        if resp.status_code == 429 or resp.status_code >= 500:
-            last_err = f"HTTP {resp.status_code}"
-            if attempt == 0:
-                time.sleep(_retry_after(resp))
-                continue
-            break
-        if resp.status_code != 200:
-            raise CollectorError(f"Wikidata query failed: HTTP {resp.status_code}")
-        try:
-            return resp.json()
-        except ValueError:
-            raise CollectorError("Wikidata returned a non-JSON response") from None
-    raise CollectorError(f"Wikidata query failed after retry: {last_err}")
-
-
-def _retry_after(resp: requests.Response) -> float:
-    try:
-        return min(max(float(resp.headers.get("Retry-After", 2)), 1.0), 10.0)
-    except ValueError:
-        return 2.0
+    return get_json(session, ENDPOINT, ua=ua, source=SOURCE_NAME,
+                    params={"query": query, "format": "json"},
+                    accept="application/sparql-results+json")
 
 
 # ---------------------------------------------------------------- parsing --
@@ -284,3 +291,48 @@ def _to_record(it: dict) -> dict:
         "key_people": people,
         "links": links,
     }
+
+
+def parse_facts(data: dict) -> dict[str, Any]:
+    """Rows from FACTS_QUERY -> latest-dated value per fact, plus listings/CIK."""
+    rows = (data.get("results") or {}).get("bindings") or []
+    listings: dict[tuple, dict] = {}
+    cik = None
+    series: dict[str, list] = {"employees": [], "revenue": [], "operating_income": []}
+    for row in rows:
+        kind = _val(row, "kind")
+        if kind == "listing":
+            ex = _val(row, "exchangeLabel") or _qid(_val(row, "exchange")) or "?"
+            ticker = _val(row, "ticker")
+            listings.setdefault((ex, ticker), {"exchange": ex, "ticker": ticker})
+        elif kind == "cik":
+            digits = re.sub(r"\D", "", _val(row, "value") or "")
+            if digits and len(digits) <= 10:
+                cik = digits.zfill(10)
+        elif kind in series:
+            try:
+                value = float(_val(row, "value"))
+            except (TypeError, ValueError):
+                continue
+            date = (_val(row, "date") or "")[:10].lstrip("+") or None
+            unit = _qid(_val(row, "unit"))
+            series[kind].append({"value": value, "as_of": date,
+                                 "currency": _CURRENCIES.get(unit) if unit else None})
+    # A ticker-less duplicate of an exchange that also has a ticker is noise.
+    with_ticker = {k[0] for k in listings if k[1]}
+    traded = [v for k, v in listings.items() if k[1] or k[0] not in with_ticker]
+    out: dict[str, Any] = {"listings": traded, "cik": cik}
+    for kind, vals in series.items():
+        out[kind] = _latest(vals, money=(kind != "employees"))
+    if out["employees"]:
+        out["employees"]["value"] = int(out["employees"]["value"])
+    return out
+
+
+def _latest(vals: list[dict], money: bool) -> dict | None:
+    if money:  # a value we can't put a currency on is useless in the report
+        vals = [v for v in vals if v["currency"]]
+    if not vals:
+        return None
+    # Latest dated value; undated only if nothing is dated.
+    return sorted(vals, key=lambda v: (v["as_of"] is not None, v["as_of"] or "", v["value"]))[-1]

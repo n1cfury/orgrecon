@@ -31,6 +31,34 @@ def _safe_url(url: Any) -> str | None:
 
 _env.filters["safe_url"] = _safe_url
 
+_SYMBOLS = {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}
+
+
+def _money(v: Any, currency: str | None = None) -> str:
+    """12_345_000_000, 'USD' -> '$12.35B'. Unknown currencies get a code suffix."""
+    if not isinstance(v, (int, float)):
+        return "—"
+    sign = "−" if v < 0 else ""
+    a = abs(v)
+    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if a >= div:
+            num = f"{a / div:.2f}".rstrip("0").rstrip(".") + suf
+            break
+    else:
+        num = f"{a:,.0f}"
+    sym = _SYMBOLS.get(currency or "")
+    if sym:
+        return f"{sign}{sym}{num}"
+    return f"{sign}{num} {currency}" if currency else f"{sign}{num}"
+
+
+def _num(v: Any) -> str:
+    return f"{v:,}" if isinstance(v, int) else "—"
+
+
+_env.filters["money"] = _money
+_env.filters["num"] = _num
+
 
 def render_report(result: dict[str, Any]) -> str:
     return _env.get_template("report.html").render(r=result)

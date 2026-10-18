@@ -5,16 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>{{ r.record.name if r.found else r.domain }} — company recon</title>
+<title>{{ r.business.name if r.found else r.domain }} — company recon</title>
 <style>
   :root {
     --bg: #f5f5f2; --card: #ffffff; --ink: #1c1c1a; --muted: #6b6b66;
     --line: #e2e1dc; --accent: #2f5d8a; --tag: #eef2f6;
+    --reg-bg: #166534; --reg-ink: #fde047; --reg-line: #14532d;
+    --up: #15803d; --down: #b91c1c;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #141413; --card: #1e1e1c; --ink: #ebeae5; --muted: #9a9993;
       --line: #33332f; --accent: #8fb4dc; --tag: #26303a;
+      --reg-bg: #14532d; --reg-ink: #fde047; --reg-line: #166534;
+      --up: #4ade80; --down: #f87171;
     }
   }
   * { box-sizing: border-box; }
@@ -47,7 +51,21 @@
   footer dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; }
   footer dt { font-weight: 600; }
   footer dd { margin: 0; word-break: break-all; }
+  h2.section { margin: 28px 0 10px; font-size: 13px; }
+  h2.section:first-of-type { margin-top: 0; }
+  .sub { padding: 14px 24px; border-top: 1px solid var(--line); }
+  .sub h3 { margin: 0 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  table.regs { border-radius: 6px; overflow: hidden; }
+  table.regs td, table.regs th { background: var(--reg-bg); color: var(--reg-ink); border-bottom: 1px solid var(--reg-line); padding: 8px 12px; width: auto; text-transform: none; letter-spacing: 0; font-size: 14px; }
+  table.regs th { font-weight: 700; white-space: nowrap; }
+  table.regs .full { opacity: .85; font-size: 12px; }
+  .note { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+  .up { color: var(--up); font-weight: 700; }
+  .down { color: var(--down); font-weight: 700; }
+  .private { padding: 20px 24px; color: var(--muted); }
+  .warn { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 13px; }
   @media (max-width: 520px) {
+    table.regs th, table.regs td { display: table-cell; width: auto; }
     th, td { display: block; width: 100%; padding: 8px 16px; }
     th { border-bottom: 0; padding-bottom: 0; }
     header, .links, .notfound { padding-left: 16px; padding-right: 16px; }
@@ -59,7 +77,8 @@
 {% macro dash() %}<span class="empty">—</span>{% endmacro %}
 {% macro link(text, url) %}{% set u = url | safe_url %}{% if u %}<a href="{{ u }}" rel="noopener noreferrer">{{ text }}</a>{% else %}{{ text }}{% endif %}{% endmacro %}
 {% if r.found %}
-{% set rec = r.record %}
+{% set rec = r.business %}
+  <h2 class="section">Business info</h2>
   <div class="card">
     <header>
       <h1>{{ rec.name }}</h1>
@@ -69,11 +88,13 @@
     <table>
       <tr><th>Type</th><td>
         <strong>{{ rec.type.ownership }}</strong>
-        {% if rec.type.exchanges %}<span class="role"> · {{ rec.type.exchanges | join(", ") }}</span>{% endif %}
         {% if rec.type.instance_of %}<div>{% for t in rec.type.instance_of %}<span class="tag">{{ t }}</span>{% endfor %}</div>{% endif %}
       </td></tr>
       <tr><th>Industry</th><td>
         {% if rec.industry %}{% for i in rec.industry %}<span class="tag">{{ i }}</span>{% endfor %}{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      <tr><th>Company size</th><td>
+        {% if rec.size %}<strong>{{ rec.size.band }}</strong> · {{ rec.size.employees | num }} employees{% if rec.size.as_of %} <span class="role">(as of {{ rec.size.as_of }})</span>{% endif %}{% else %}{{ dash() }}{% endif %}
       </td></tr>
       <tr><th>Founded</th><td>{{ rec.founded or dash() }}</td></tr>
       <tr><th>Headquarters</th><td>
@@ -89,12 +110,62 @@
         {% else %}{{ dash() }}{% endif %}
       </td></tr>
     </table>
+    <div class="sub">
+      <h3>Likely regulations</h3>
+      {% if rec.regulations %}
+      <table class="regs">
+      {% for g in rec.regulations %}
+        <tr><th>{{ g.name }}</th><td>{{ g.reason }}<div class="full">{{ g.full }}</div></td></tr>
+      {% endfor %}
+      </table>
+      {% else %}{{ dash() }} <span class="role">No industry match</span>{% endif %}
+      <p class="note">Indicative only, inferred from industry and listing data. Not a legal determination.</p>
+    </div>
     <div class="links">
     {% for l in rec.links %}
       {{ link(l.label ~ " ↗", l.url) }}
     {% endfor %}
     </div>
   </div>
+
+  <h2 class="section">Financials</h2>
+  <div class="card">
+  {% set f = r.financials %}
+  {% if f.public %}
+    <table>
+      <tr><th>Traded as</th><td>
+        {% if f.traded_as %}<ul>{% for t in f.traded_as %}<li>{% if t.ticker %}<strong>{{ t.ticker }}</strong> · {% endif %}{{ t.exchange }}</li>{% endfor %}</ul>{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      {% for label, m in [("Revenue", f.revenue), ("Operating income", f.operating_income)] %}
+      <tr><th>{{ label }}</th><td>
+        {% if m %}<strong>{{ m.value | money(m.currency) }}</strong>{% if m.period %} <span class="role">{{ m.period }}</span>{% endif %}<div class="role">Source: {{ m.source }}</div>{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      {% endfor %}
+      <tr><th>Employees</th><td>
+        {% if f.employees %}<strong>{{ f.employees.value | num }}</strong>{% if f.employees.as_of %} <span class="role">as of {{ f.employees.as_of }}</span>{% endif %}{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      <tr><th>Quarterly earnings</th><td>
+        {% set e = f.earnings %}
+        {% if e %}
+          {% if e.trend == "increase" %}<span class="up">▲ Increase</span>
+          {% elif e.trend == "decrease" %}<span class="down">▼ Decrease</span>
+          {% elif e.trend == "flat" %}<strong>Flat</strong>
+          {% else %}<span class="role">Trend unavailable (no adjacent prior quarter)</span>{% endif %}
+          <ul class="role">
+            <li>Current: {{ e.latest.value | money(e.currency) }} · {{ e.latest.label }}{% if e.latest.derived %} (derived: FY − 9 mo){% endif %}</li>
+            {% if e.previous %}<li>Previous: {{ e.previous.value | money(e.currency) }} · {{ e.previous.label }}{% if e.previous.derived %} (derived: FY − 9 mo){% endif %}</li>{% endif %}
+          </ul>
+          <div class="role">{{ e.metric }} · Source: {{ e.source }}</div>
+        {% else %}{{ dash() }} <span class="role">No SEC quarterly filings available</span>{% endif %}
+      </td></tr>
+    </table>
+  {% else %}
+    <div class="private">Private company, limited information is available.</div>
+  {% endif %}
+  </div>
+  {% if r.warnings %}
+  <div class="warn">{% for w in r.warnings %}<div>⚠ {{ w }}</div>{% endfor %}</div>
+  {% endif %}
   {% if r.other_matches %}
   <section class="other">
     <h2>Other matches</h2>
@@ -116,8 +187,10 @@
   <footer>
     <dl>
       <dt>Queried domain</dt><dd>{{ r.domain }}</dd>
-      <dt>Retrieved</dt><dd>{{ r.source.retrieved_at }}</dd>
-      <dt>Source</dt><dd>{{ r.source.name }} ({{ r.source.url }}) · CC0</dd>
+      <dt>Generated</dt><dd>{{ r.generated_at }}</dd>
+      {% for s in r.sources %}
+      <dt>Source</dt><dd>{{ s.name }} ({{ s.url }}) · retrieved {{ s.retrieved_at }}</dd>
+      {% endfor %}
     </dl>
   </footer>
 </main>
