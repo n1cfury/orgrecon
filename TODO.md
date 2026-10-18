@@ -1,0 +1,25 @@
+# TODO
+
+## Next up
+
+- [ ] **Add Shodan to the InfoSec centric section**
+  - New optional collector `recon/collectors/shodan.py`. Key from a
+    `SHODAN_API_KEY` env var, never hardcoded. Skip with a warning when
+    it's unset.
+  - Look up the IPs that DNS already resolved (`report["infosec"]["dns"]`),
+    so there's no extra resolution.
+  - Candidates for the report: open ports and services, product/version
+    banners, known CVEs (`vulns`), TLS cert subject/SANs, hostnames, last
+    seen.
+  - Watch for: CDN-fronted IPs (ASN flagged "CDN/cloud") show the CDN's
+    edge, not the company. Flag them the same way. Free-tier query credits
+    are limited, so cap the number of IPs per run.
+  - Add `"shodan"` to `OPTIONAL_SOURCES` in `pipeline.py` so `--skip shodan`
+    works.
+
+## Later (from the original brief)
+
+- [ ] crt.sh / Certificate Transparency: subdomain discovery
+- [ ] Caching
+- [ ] Web UI (Flask/FastAPI)
+- [ ] Docker

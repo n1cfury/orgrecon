@@ -5,13 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="referrer" content="no-referrer">
-<title>{{ r.business.name if r.found else r.domain }} — company recon</title>
+<title>{{ r.business.name if r.business else r.domain }} — company recon</title>
 <style>
   :root {
     --bg: #f5f5f2; --card: #ffffff; --ink: #1c1c1a; --muted: #6b6b66;
     --line: #e2e1dc; --accent: #2f5d8a; --tag: #eef2f6;
     --reg-bg: #166534; --reg-ink: #fde047; --reg-line: #14532d;
     --up: #15803d; --down: #b91c1c;
+    --good-bg: #dcfce7; --good-ink: #14532d; --warn-bg: #fef3c7; --warn-ink: #78350f;
+    --bad-bg: #fee2e2; --bad-ink: #7f1d1d;
   }
   @media (prefers-color-scheme: dark) {
     :root {
@@ -19,6 +21,8 @@
       --line: #33332f; --accent: #8fb4dc; --tag: #26303a;
       --reg-bg: #14532d; --reg-ink: #fde047; --reg-line: #166534;
       --up: #4ade80; --down: #f87171;
+      --good-bg: #14532d; --good-ink: #bbf7d0; --warn-bg: #713f12; --warn-ink: #fef3c7;
+      --bad-bg: #7f1d1d; --bad-ink: #fee2e2;
     }
   }
   * { box-sizing: border-box; }
@@ -63,6 +67,16 @@
   .up { color: var(--up); font-weight: 700; }
   .down { color: var(--down); font-weight: 700; }
   .private { padding: 20px 24px; color: var(--muted); }
+  .sub.first { border-top: 0; }
+  table.kv th, table.kv td { padding: 6px 0; border-bottom: 0; }
+  table.kv th { width: 30%; padding-right: 12px; }
+  h3.gap { margin-top: 18px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+  .small { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .flag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; }
+  .flag.good { background: var(--good-bg); color: var(--good-ink); }
+  .flag.warnf { background: var(--warn-bg); color: var(--warn-ink); }
+  .flag.bad { background: var(--bad-bg); color: var(--bad-ink); }
   .warn { margin-top: 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; color: var(--muted); font-size: 13px; }
   @media (max-width: 520px) {
     table.regs th, table.regs td { display: table-cell; width: auto; }
@@ -76,7 +90,7 @@
 <main>
 {% macro dash() %}<span class="empty">—</span>{% endmacro %}
 {% macro link(text, url) %}{% set u = url | safe_url %}{% if u %}<a href="{{ u }}" rel="noopener noreferrer">{{ text }}</a>{% else %}{{ text }}{% endif %}{% endmacro %}
-{% if r.found %}
+{% if r.business %}
 {% set rec = r.business %}
   <h2 class="section">Business info</h2>
   <div class="card">
@@ -163,9 +177,6 @@
     <div class="private">Private company, limited information is available.</div>
   {% endif %}
   </div>
-  {% if r.warnings %}
-  <div class="warn">{% for w in r.warnings %}<div>⚠ {{ w }}</div>{% endfor %}</div>
-  {% endif %}
   {% if r.other_matches %}
   <section class="other">
     <h2>Other matches</h2>
@@ -177,13 +188,95 @@
   </section>
   {% endif %}
 {% else %}
+  <h2 class="section">Business info</h2>
   <div class="card">
     <div class="notfound">
+    {% if r.wikidata_status == "not_found" %}
       <h1>No Wikidata record found for {{ r.domain }}</h1>
       <p class="desc">No item lists this domain as its official website (P856). The company may be listed under a different domain, or not be on Wikidata at all.</p>
+    {% elif r.wikidata_status == "error" %}
+      <h1>{{ r.domain }}</h1>
+      <p class="desc">Wikidata could not be reached, so business and financial info is unavailable. See warnings below.</p>
+    {% else %}
+      <h1>{{ r.domain }}</h1>
+      <p class="desc">Wikidata was skipped; business and financial info not collected.</p>
+    {% endif %}
     </div>
   </div>
 {% endif %}
+
+{% set sec = r.infosec %}
+{% macro status_note(block, what) %}{% if block.status == "skipped" %}<span class="role">{{ what }} skipped</span>{% elif block.status == "error" %}<span class="role">{{ what }} unavailable: {{ block.note }}</span>{% else %}<span class="role">{{ block.note or (what ~ " unavailable") }}</span>{% endif %}{% endmacro %}
+  <h2 class="section">InfoSec centric</h2>
+  <div class="card">
+    <div class="sub first">
+      <h3>Registrar &amp; WHOIS{% if sec.whois.domain != r.domain %} <span class="role">({{ sec.whois.domain }})</span>{% endif %}</h3>
+      {% set w = sec.whois.data %}
+      {% if sec.whois.status == "ok" %}
+      <table class="kv">
+        <tr><th>Registrar</th><td>{% if w.registrar %}{{ w.registrar.name or dash() }}{% if w.registrar.iana_id %} <span class="role">IANA {{ w.registrar.iana_id }}</span>{% endif %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>Registrant</th><td>{% if w.registrant and (w.registrant.org or w.registrant.country) %}{{ w.registrant.org or "—" }}{% if w.registrant.country %} <span class="role">· {{ w.registrant.country }}</span>{% endif %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>Created</th><td>{% if w.created %}{{ w.created }}{% if w.age_years is not none %} <span class="role">({{ w.age_years }} yrs)</span>{% endif %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>Expires</th><td>{% if w.expires %}{% if w.expiring_soon %}<span class="flag bad">{{ w.expires }} · {{ w.days_to_expiry }} days</span>{% else %}{{ w.expires }}{% endif %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>Updated</th><td>{{ w.updated or dash() }}</td></tr>
+        <tr><th>Status</th><td>{% if w.status %}{% for st in w.status %}<span class="tag">{{ st }}</span>{% endfor %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>DNSSEC</th><td>{% if w.dnssec is none %}{{ dash() }}{% elif w.dnssec %}<span class="flag good">Signed</span>{% else %}<span class="flag warnf">Unsigned</span>{% endif %}</td></tr>
+        <tr><th>Abuse contact</th><td>{% if w.abuse_contact and (w.abuse_contact.email or w.abuse_contact.phone) %}{{ w.abuse_contact.email or "" }}{% if w.abuse_contact.phone %} <span class="role">{{ w.abuse_contact.phone }}</span>{% endif %}{% else %}{{ dash() }}{% endif %}</td></tr>
+      </table>
+      {% else %}{{ dash() }} {{ status_note(sec.whois, "RDAP") }}{% endif %}
+    </div>
+
+    <div class="sub">
+      <h3>DNS</h3>
+      {% set d = sec.dns %}
+      {% if d.status == "ok" %}
+      {% set rec_ = d.records %}
+      <table class="kv">
+        <tr><th>A</th><td class="mono">{% if rec_.A %}{{ rec_.A | join(", ") }}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>AAAA</th><td class="mono">{% if rec_.AAAA %}{{ rec_.AAAA | join(", ") }}{% else %}{{ dash() }}{% endif %}</td></tr>
+        {% if rec_.www_CNAME or rec_.www_A %}
+        <tr><th>www</th><td class="mono">{% if rec_.www_CNAME %}CNAME {{ rec_.www_CNAME | join(", ") }}{% endif %}{% if rec_.www_A %}{% if rec_.www_CNAME %}<br>{% endif %}A {{ rec_.www_A | join(", ") }}{% endif %}</td></tr>
+        {% endif %}
+        <tr><th>NS</th><td class="mono">{% if rec_.NS %}{{ rec_.NS | join("<br>" | safe) }}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>MX</th><td class="mono">{% if rec_.MX %}{% for m in rec_.MX %}{{ m.pref }} {{ m.host or "." }}{% if not loop.last %}<br>{% endif %}{% endfor %}{% else %}{{ dash() }}{% endif %}</td></tr>
+        <tr><th>CAA</th><td class="mono">{% if rec_.CAA %}{{ rec_.CAA | join("<br>" | safe) }}{% else %}<span class="role">None (any CA may issue)</span>{% endif %}</td></tr>
+      </table>
+      {% set em = d.email %}
+      <h3 class="gap">Email security</h3>
+      <table class="kv">
+        <tr><th>Mail platform</th><td>{% if em.mail_providers %}{{ em.mail_providers | join(", ") }}{% elif not em.accepts_mail %}<span class="role">Does not accept mail</span>{% else %}<span class="role">Unrecognized / self-hosted</span>{% endif %}</td></tr>
+        <tr><th>SPF</th><td>{% if em.spf %}{% if em.spf_all and em.spf_all.startswith("-") %}<span class="flag good">{{ em.spf_all }}</span>{% elif em.spf_all and em.spf_all.startswith("~") %}<span class="flag warnf">{{ em.spf_all }}</span>{% else %}<span class="flag bad">{{ em.spf_all }}</span>{% endif %}<div class="mono small">{{ em.spf }}</div>{% else %}<span class="flag bad">Missing</span>{% endif %}</td></tr>
+        <tr><th>DMARC</th><td>{% if em.dmarc %}{% if em.dmarc_policy in ("reject", "quarantine") %}<span class="flag good">p={{ em.dmarc_policy }}</span>{% else %}<span class="flag warnf">p={{ em.dmarc_policy or "?" }}</span>{% endif %}<div class="mono small">{{ em.dmarc }}</div>{% else %}<span class="flag bad">Missing</span>{% endif %}</td></tr>
+      </table>
+      {% if d.verification_tokens %}
+      <h3 class="gap">SaaS seen in TXT records</h3>
+      <div>{% for t in d.verification_tokens %}<span class="tag">{{ t }}</span>{% endfor %}</div>
+      {% endif %}
+      {% else %}{{ dash() }} {{ status_note(d, "DNS") }}{% endif %}
+    </div>
+
+    <div class="sub">
+      <h3>ASN</h3>
+      {% set n = sec.asn %}
+      {% if n.status == "ok" and n.asns %}
+      <table class="kv">
+      {% for x in n.asns %}
+        <tr><th class="mono">AS{{ x.asn }}</th><td>{{ x.name or "—" }}{% if x.shared_infra %} <span class="flag warnf">CDN/cloud</span>{% endif %}
+          <div class="role mono">{{ x.prefixes | join(", ") }}{% if x.country %} · {{ x.country }}{% endif %}{% if x.registry %} · {{ x.registry | upper }}{% endif %}</div>
+          <div class="role mono">IPs: {{ x.ips | join(", ") }}</div></td></tr>
+      {% endfor %}
+      </table>
+      {% if n.asns | selectattr("shared_infra") | list %}<p class="note">CDN/cloud ASNs show the provider's network, not the company's own. Origin IPs may differ.</p>{% endif %}
+      {% if n.unmapped %}<p class="note">No ASN mapping: <span class="mono">{{ n.unmapped | join(", ") }}</span></p>{% endif %}
+      {% if n.truncated %}<p class="note">{{ n.truncated }} more IP(s) not looked up.</p>{% endif %}
+      {% elif n.status == "ok" %}{{ dash() }} <span class="role">No ASN mapping for these IPs</span>
+      {% else %}{{ dash() }} {{ status_note(n, "ASN lookup") }}{% endif %}
+    </div>
+  </div>
+
+  {% if r.warnings %}
+  <div class="warn">{% for w in r.warnings %}<div>⚠ {{ w }}</div>{% endfor %}</div>
+  {% endif %}
   <footer>
     <dl>
       <dt>Queried domain</dt><dd>{{ r.domain }}</dd>

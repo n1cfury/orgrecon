@@ -6,6 +6,7 @@ multiplication, parent/subsidiary matches, duplicate filings, unreported
 Q4) and include hostile values to check escaping.
 """
 import io
+from datetime import date
 import sys
 import tempfile
 import unittest
@@ -18,7 +19,7 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from recon import regulations  # noqa: E402
-from recon.collectors import CollectorError, edgar, wikidata  # noqa: E402
+from recon.collectors import CollectorError, asn, dns, edgar, rdap, wikidata  # noqa: E402
 from recon.normalize import InvalidDomainError, normalize_domain, url_variants  # noqa: E402
 from recon.pipeline import build_report  # noqa: E402
 from recon.render import _money, render_report  # noqa: E402
@@ -120,6 +121,63 @@ def companyfacts():
     }
 
 
+def rdap_bootstrap():
+    return {"services": [[["com", "net"], ["https://rdap.example-registry.test/v1/"]],
+                         [["org"], ["http://insecure.test/", "https://rdap.org-registry.test/"]]]}
+
+
+def rdap_domain(expiry="2031-08-13T04:00:00Z"):
+    return {
+        "objectClassName": "domain", "ldhName": "EXAMPLE.COM",
+        "status": ["client transfer prohibited", "client delete prohibited"],
+        "events": [{"eventAction": "registration", "eventDate": "1995-08-14T04:00:00Z"},
+                   {"eventAction": "expiration", "eventDate": expiry},
+                   {"eventAction": "last changed", "eventDate": "2024-08-14T07:01:34Z"}],
+        "nameservers": [{"ldhName": "NS2.EXAMPLE-DNS.TEST"}, {"ldhName": "NS1.EXAMPLE-DNS.TEST"}],
+        "secureDNS": {"delegationSigned": True},
+        "entities": [
+            {"roles": ["registrar"], "handle": "292",
+             "publicIds": [{"type": "IANA Registrar ID", "identifier": "292"}],
+             "vcardArray": ["vcard", [["version", {}, "text", "4.0"],
+                                      ["fn", {}, "text", "Example Registrar, Inc."]]],
+             "entities": [{"roles": ["abuse"], "vcardArray": ["vcard", [
+                 ["fn", {}, "text", ""], ["tel", {"type": "voice"}, "uri", "tel:+1.5555550100"],
+                 ["email", {}, "text", "abuse@registrar.test"]]]}]},
+            {"roles": ["registrant"], "vcardArray": ["vcard", [
+                ["org", {}, "text", "REDACTED FOR PRIVACY"],
+                ["adr", {"cc": "US"}, "text", ["", "", "", "", "", "", ""]]]]},
+        ],
+    }
+
+
+# name -> type -> list of Answer dicts. Apex sits on a CDN (Cloudflare-like ASN).
+ZONE = {
+    "example.com": {
+        "A": ["104.16.1.1", "104.16.2.2", "not-an-ip"],
+        "AAAA": ["2606:4700::1"],
+        "MX": ["10 example-com.mail.protection.outlook.com.", "20 mx2.pphosted.com."],
+        "NS": ["ns1.example-dns.test.", "ns2.example-dns.test."],
+        "TXT": ['"v=spf1 include:spf.protection.outlook.com " "-all"',
+                '"google-site-verification=abc123"', '"MS=ms12345678"',
+                '"atlassian-domain-verification=xyz"'],
+        "CAA": ['0 issue "letsencrypt.org"'],
+    },
+    "_dmarc.example.com": {"TXT": ['"v=DMARC1; p=quarantine; rua=mailto:d@example.com"']},
+    "www.example.com": {"CNAME": ["example.com.cdn.test."]},
+    "1.1.16.104.origin.asn.cymru.com": {"TXT": ['"13335 | 104.16.0.0/13 | US | arin | 2014-03-28"']},
+    "2.2.16.104.origin.asn.cymru.com": {"TXT": ['"13335 | 104.16.0.0/13 | US | arin | 2014-03-28"']},
+    "AS13335.asn.cymru.com": {"TXT": ['"13335 | US | arin | 2010-07-14 | CLOUDFLARENET - Cloudflare, Inc., US"']},
+}
+TYPE_NUM = {"A": 1, "NS": 2, "CNAME": 5, "MX": 15, "TXT": 16, "AAAA": 28, "CAA": 257}
+
+
+def doh_answer(zone, name, rtype):
+    if name not in zone:
+        return {"Status": 3}
+    return {"Status": 0, "Answer": [{"name": name, "type": TYPE_NUM[rtype], "TTL": 300, "data": d}
+                                   for d in zone[name].get(rtype, [])]}
+
+
 class FakeResp:
     def __init__(self, status, payload=None, headers=None):
         self.status_code = status
@@ -135,19 +193,43 @@ class FakeResp:
 class FakeSession:
     """Routes by URL; SPARQL split by query text. Values: payload or callable."""
 
-    def __init__(self, main=None, facts=None, sec=None, tickers=None):
+    def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
+                 rdap=None, zone=None, doh=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
                        "tickers": tickers or FakeResp(200, {"0": {"cik_str": 999999,
-                                                                  "ticker": "EXMP"}})}
+                                                                  "ticker": "EXMP"}}),
+                       "bootstrap": bootstrap or FakeResp(200, rdap_bootstrap()),
+                       "rdap": rdap or FakeResp(200, rdap_domain())}
+        self.zone = ZONE if zone is None else zone
+        self.doh = doh  # override: response/exception/list for every DoH call
         self.calls = []
+        self.dns_names = []
 
     def get(self, url, params=None, headers=None, timeout=None):
         if "wikidata" in url:
             key = "facts" if "UNION" in params["query"] else "main"
         elif "company_tickers" in url:
             key = "tickers"
+        elif "data.iana.org" in url:
+            key = "bootstrap"
+        elif "/domain/" in url:
+            key = "rdap"
+            self.calls.append((key, url, timeout))
+            r = self.routes[key]
+            if callable(r):
+                return r(url)
+            return r if not isinstance(r, list) else r.pop(0)
+        elif "dns-query" in url:
+            self.calls.append(("dns", headers, timeout))
+            self.dns_names.append((params["name"], params["type"]))
+            if self.doh is not None:
+                r = self.doh.pop(0) if isinstance(self.doh, list) else self.doh
+                if isinstance(r, Exception):
+                    raise r
+                return r
+            return FakeResp(200, doh_answer(self.zone, params["name"], params["type"]))
         else:
             key = "sec"
         self.calls.append((key, headers, timeout))
@@ -157,6 +239,10 @@ class FakeSession:
         if isinstance(r, Exception):
             raise r
         return r
+
+
+def biz_calls(s):
+    return [k for k, *_ in s.calls if k in ("main", "facts", "tickers", "sec")]
 
 
 # ----------------------------------------------------------------- tests --
@@ -286,11 +372,111 @@ class RegulationTests(unittest.TestCase):
         self.assertIsNone(regulations.size_band(None))
 
 
+class RdapTests(unittest.TestCase):
+    def test_parse(self):
+        w = rdap.parse_rdap(rdap_domain(), today=date(2026, 10, 17))
+        self.assertEqual(w["registrar"], {"name": "Example Registrar, Inc.", "iana_id": "292"})
+        self.assertEqual(w["abuse_contact"], {"email": "abuse@registrar.test", "phone": "+1.5555550100"})
+        self.assertEqual(w["registrant"], {"org": "Redacted", "country": "US"})
+        self.assertEqual(w["created"], "1995-08-14")
+        self.assertEqual(w["age_years"], 31.2)
+        self.assertFalse(w["expiring_soon"])
+        self.assertTrue(w["dnssec"])
+        self.assertEqual(w["nameservers"], ["ns1.example-dns.test", "ns2.example-dns.test"])
+
+    def test_expiring_soon(self):
+        w = rdap.parse_rdap(rdap_domain("2026-11-01T00:00:00Z"), today=date(2026, 10, 17))
+        self.assertTrue(w["expiring_soon"])
+        self.assertEqual(w["days_to_expiry"], 15)
+
+    def test_https_base_only(self):
+        self.assertEqual(rdap._rdap_base(rdap_bootstrap(), "org"), "https://rdap.org-registry.test/")
+        self.assertIsNone(rdap._rdap_base(rdap_bootstrap(), "zz"))
+
+    def test_no_rdap_for_tld(self):
+        s = FakeSession()
+        res = rdap.collect("example.zz", contact="x", session=s)
+        self.assertFalse(res["available"])
+        self.assertIn(".zz", res["reason"])
+
+    def test_walks_up_from_subdomain(self):
+        def route(url):
+            return FakeResp(200, rdap_domain()) if url.endswith("/domain/example.com") \
+                else FakeResp(404)
+        s = FakeSession(rdap=route)
+        res = rdap.collect("shop.example.com", contact="x", session=s)
+        self.assertEqual(res["domain"], "example.com")
+        self.assertEqual([u for k, u, _ in s.calls if k == "rdap"][-1],
+                         "https://rdap.example-registry.test/v1/domain/example.com")
+
+
+class DnsTests(unittest.TestCase):
+    def setUp(self):
+        self.s = FakeSession()
+        self.res = dns.collect("example.com", resolver=dns.Resolver(self.s, "x"))
+
+    def test_records(self):
+        rec = self.res["records"]
+        self.assertEqual(rec["A"], ["104.16.1.1", "104.16.2.2"])  # junk dropped
+        self.assertEqual(rec["AAAA"], ["2606:4700::1"])
+        self.assertEqual(rec["MX"][0], {"pref": 10, "host": "example-com.mail.protection.outlook.com"})
+        self.assertEqual(rec["www_CNAME"], ["example.com.cdn.test"])
+        self.assertEqual(rec["CAA"], ['0 issue "letsencrypt.org"'])
+
+    def test_email_posture(self):
+        em = self.res["email"]
+        self.assertEqual(em["spf"], "v=spf1 include:spf.protection.outlook.com -all")
+        self.assertEqual(em["spf_all"], "-all (hard fail)")
+        self.assertEqual(em["dmarc_policy"], "quarantine")
+        self.assertEqual(em["mail_providers"], ["Microsoft 365", "Proofpoint"])
+
+    def test_tokens(self):
+        self.assertEqual(self.res["verification_tokens"], ["Google", "Microsoft 365", "Atlassian"])
+
+    def test_spf_variants(self):
+        p = lambda spf: dns.email_posture([], [spf], [])["spf_all"]
+        self.assertEqual(p("v=spf1 ~all"), "~all (soft fail)")
+        self.assertEqual(p("v=spf1 +all"), "+all (allow any!)")
+        self.assertEqual(p("v=spf1 include:x"), "no 'all' (open-ended)")
+        self.assertIsNone(dns.email_posture([], [], [])["spf"])
+
+    def test_null_mx(self):
+        em = dns.email_posture([{"pref": 0, "host": ""}], [], [])
+        self.assertFalse(em["accepts_mail"])
+
+    def test_servfail(self):
+        s = FakeSession(doh=FakeResp(200, {"Status": 2}))
+        with self.assertRaises(CollectorError):
+            dns.collect("example.com", resolver=dns.Resolver(s, "x"))
+
+    def test_doh_url_env(self):
+        with mock.patch.dict("os.environ", {"RECON_DOH_URL": "https://doh.internal.test/dns-query"}):
+            self.assertEqual(dns.Resolver(FakeSession()).url, "https://doh.internal.test/dns-query")
+
+
+class AsnTests(unittest.TestCase):
+    def test_origin_names(self):
+        self.assertEqual(asn.origin_name("104.16.1.1"), "1.1.16.104.origin.asn.cymru.com")
+        self.assertTrue(asn.origin_name("2606:4700::1").endswith(".0.0.7.4.6.0.6.2.origin6.asn.cymru.com"))
+
+    def test_collect(self):
+        s = FakeSession()
+        res = asn.collect(["104.16.1.1", "104.16.2.2", "2606:4700::1"], dns.Resolver(s, "x"))
+        self.assertEqual(len(res["asns"]), 1)
+        a = res["asns"][0]
+        self.assertEqual(a["asn"], 13335)
+        self.assertEqual(a["ips"], ["104.16.1.1", "104.16.2.2"])
+        self.assertTrue(a["shared_infra"])
+        self.assertEqual(res["unmapped"], ["2606:4700::1"])
+        # one name lookup per ASN, not per IP
+        self.assertEqual([n for n, _ in s.dns_names].count("AS13335.asn.cymru.com"), 1)
+
+
 class PipelineTests(unittest.TestCase):
     def test_public_with_sec(self):
         s = FakeSession()
         r = build_report("example.com", contact="x", session=s)
-        self.assertEqual([k for k, *_ in s.calls], ["main", "facts", "sec"])
+        self.assertEqual(biz_calls(s), ["main", "facts", "sec"])
         f = r["financials"]
         self.assertTrue(f["public"])
         self.assertEqual(f["revenue"]["source"], "SEC EDGAR")
@@ -299,12 +485,13 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(r["business"]["size"]["band"], "Enterprise")
         self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])
         self.assertEqual(r["warnings"], [])
-        self.assertEqual(len(r["sources"]), 2)
+        self.assertEqual([x["name"] for x in r["sources"]],
+                         ["Wikidata", "SEC EDGAR", "RDAP", "DNS (DoH)", "Team Cymru IP-to-ASN"])
 
     def test_cik_resolved_from_ticker(self):
         s = FakeSession(facts=FakeResp(200, facts_rows(cik=False)))
         r = build_report("example.com", contact="x", session=s)
-        self.assertEqual([k for k, *_ in s.calls], ["main", "facts", "tickers", "sec"])
+        self.assertEqual(biz_calls(s), ["main", "facts", "tickers", "sec"])
         self.assertEqual(r["financials"]["revenue"]["source"], "SEC EDGAR")
 
     @mock.patch("recon.http.time.sleep")
@@ -348,16 +535,30 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("test@example.invalid", headers["User-Agent"])
 
     @mock.patch("recon.http.time.sleep")
-    def test_wikidata_failure_is_fatal(self, _sleep):
+    def test_wikidata_failure_not_fatal(self, _sleep):
         s = FakeSession(main=[FakeResp(503), FakeResp(502)])
-        with self.assertRaises(CollectorError):
-            build_report("example.com", contact="x", session=s)
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(r["wikidata_status"], "error")
+        self.assertIsNone(r["business"])
+        self.assertFalse(r["all_failed"])
+        self.assertEqual(r["infosec"]["dns"]["status"], "ok")
+        html = render_report(r)
+        self.assertIn("Wikidata could not be reached", html)
+        self.assertIn("InfoSec centric", html)
+
+    @mock.patch("recon.http.time.sleep")
+    def test_everything_blocked(self, _sleep):
+        err = requests.ConnectionError("blocked")
+        s = FakeSession(main=[err, err], bootstrap=[err, err], doh=err)
+        r = build_report("example.com", contact="x", session=s)
+        self.assertTrue(r["all_failed"])
+        self.assertEqual(r["infosec"]["asn"]["status"], "unavailable")
 
     def test_not_found(self):
-        s = FakeSession(main=FakeResp(200, {"results": {"bindings": []}}))
+        s = FakeSession(main=FakeResp(200, {"results": {"bindings": []}}), zone={})
         r = build_report("nope.example", contact="x", session=s)
         self.assertFalse(r["found"])
-        self.assertEqual([k for k, *_ in s.calls], ["main"])
+        self.assertEqual(biz_calls(s), ["main"])
         self.assertIn("No Wikidata record found for nope.example", render_report(r))
 
 
@@ -367,7 +568,10 @@ class RenderTests(unittest.TestCase):
 
     def test_sections_and_values(self):
         html = render_report(self.r)
-        for s in ("Business info", "Likely regulations", "Financials", "EXMP",
+        for s in ("InfoSec centric", "Example Registrar, Inc.", "abuse@registrar.test",
+                  "Signed", "-all (hard fail)", "p=quarantine", "Microsoft 365, Proofpoint",
+                  "AS13335", "CDN/cloud", "No ASN mapping", "Atlassian", "letsencrypt.org",
+                  "Business info", "Likely regulations", "Financials", "EXMP",
                   "$95.6B", "−$1.25B", "▲ Increase", "133,000", "Enterprise",
                   "derived: FY − 9 mo", "SEC EDGAR"):
             self.assertIn(s, html, s)
@@ -415,10 +619,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(path.name, "example.com.html")
             self.assertIn("Example Corp", path.read_text())
 
-    def test_source_error_exit_code(self):
+    def test_all_sources_failed_exit_code(self):
         with mock.patch("recon.pipeline.wikidata.collect", side_effect=CollectorError("boom")):
-            code, _, err = self._run("example.com", "--contact", "x")
+            code, _, err = self._run("example.com", "--contact", "x",
+                                     "--skip", "rdap", "--skip", "dns", "--skip", "asn")
         self.assertEqual(code, 3)
+        self.assertIn("boom", err)
 
 
 if __name__ == "__main__":
