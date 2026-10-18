@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>{{ r.record.name if r.found else r.domain }} — company recon</title>
+<style>
+  :root {
+    --bg: #f5f5f2; --card: #ffffff; --ink: #1c1c1a; --muted: #6b6b66;
+    --line: #e2e1dc; --accent: #2f5d8a; --tag: #eef2f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --card: #1e1e1c; --ink: #ebeae5; --muted: #9a9993;
+      --line: #33332f; --accent: #8fb4dc; --tag: #26303a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 32px 16px; background: var(--bg); color: var(--ink);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  main { max-width: 720px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  header { padding: 20px 24px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 24px; line-height: 1.25; }
+  .desc { margin: 4px 0 0; color: var(--muted); }
+  .domain { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; vertical-align: top; padding: 12px 24px; border-bottom: 1px solid var(--line); }
+  th { width: 34%; font-weight: 600; color: var(--muted); font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child th, tr:last-child td { border-bottom: 0; }
+  ul { margin: 0; padding: 0; list-style: none; }
+  li + li { margin-top: 4px; }
+  .tag { display: inline-block; padding: 1px 8px; margin: 2px 4px 2px 0; border-radius: 999px; background: var(--tag); font-size: 13px; }
+  .role { color: var(--muted); font-size: 13px; }
+  .empty { color: var(--muted); }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .links { padding: 14px 24px; border-top: 1px solid var(--line); display: flex; gap: 16px; flex-wrap: wrap; }
+  section.other { margin-top: 20px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 8px; }
+  .notfound { padding: 28px 24px; }
+  footer { margin-top: 20px; color: var(--muted); font-size: 12px; }
+  footer dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 0; }
+  footer dt { font-weight: 600; }
+  footer dd { margin: 0; word-break: break-all; }
+  @media (max-width: 520px) {
+    th, td { display: block; width: 100%; padding: 8px 16px; }
+    th { border-bottom: 0; padding-bottom: 0; }
+    header, .links, .notfound { padding-left: 16px; padding-right: 16px; }
+  }
+</style>
+</head>
+<body>
+<main>
+{% macro dash() %}<span class="empty">—</span>{% endmacro %}
+{% macro link(text, url) %}{% set u = url | safe_url %}{% if u %}<a href="{{ u }}" rel="noopener noreferrer">{{ text }}</a>{% else %}{{ text }}{% endif %}{% endmacro %}
+{% if r.found %}
+{% set rec = r.record %}
+  <div class="card">
+    <header>
+      <h1>{{ rec.name }}</h1>
+      {% if rec.description %}<p class="desc">{{ rec.description }}</p>{% endif %}
+      <div class="domain">{{ r.domain }}</div>
+    </header>
+    <table>
+      <tr><th>Type</th><td>
+        <strong>{{ rec.type.ownership }}</strong>
+        {% if rec.type.exchanges %}<span class="role"> · {{ rec.type.exchanges | join(", ") }}</span>{% endif %}
+        {% if rec.type.instance_of %}<div>{% for t in rec.type.instance_of %}<span class="tag">{{ t }}</span>{% endfor %}</div>{% endif %}
+      </td></tr>
+      <tr><th>Industry</th><td>
+        {% if rec.industry %}{% for i in rec.industry %}<span class="tag">{{ i }}</span>{% endfor %}{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      <tr><th>Founded</th><td>{{ rec.founded or dash() }}</td></tr>
+      <tr><th>Headquarters</th><td>
+        {% if rec.headquarters %}{{ rec.headquarters | join("; ") }}{% else %}{{ dash() }}{% endif %}
+      </td></tr>
+      <tr><th>Key people</th><td>
+        {% if rec.key_people %}
+        <ul>
+        {% for p in rec.key_people %}
+          <li>{{ link(p.name, p.url) }} <span class="role">— {{ p.role }}</span></li>
+        {% endfor %}
+        </ul>
+        {% else %}{{ dash() }}{% endif %}
+      </td></tr>
+    </table>
+    <div class="links">
+    {% for l in rec.links %}
+      {{ link(l.label ~ " ↗", l.url) }}
+    {% endfor %}
+    </div>
+  </div>
+  {% if r.other_matches %}
+  <section class="other">
+    <h2>Other matches</h2>
+    <div class="card"><table>
+    {% for m in r.other_matches %}
+      <tr><td>{{ link(m.name, m.url) }} <span class="role">{{ m.id }}</span></td></tr>
+    {% endfor %}
+    </table></div>
+  </section>
+  {% endif %}
+{% else %}
+  <div class="card">
+    <div class="notfound">
+      <h1>No Wikidata record found for {{ r.domain }}</h1>
+      <p class="desc">No item lists this domain as its official website (P856). The company may be listed under a different domain, or not be on Wikidata at all.</p>
+    </div>
+  </div>
+{% endif %}
+  <footer>
+    <dl>
+      <dt>Queried domain</dt><dd>{{ r.domain }}</dd>
+      <dt>Retrieved</dt><dd>{{ r.source.retrieved_at }}</dd>
+      <dt>Source</dt><dd>{{ r.source.name }} ({{ r.source.url }}) · CC0</dd>
+    </dl>
+  </footer>
+</main>
+</body>
+</html>
