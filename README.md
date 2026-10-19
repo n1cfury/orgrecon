@@ -27,7 +27,7 @@ See [TODO.md](TODO.md) for what's next, including Shodan.
 pip install -r requirements.txt
 export RECON_CONTACT="<your-email>"     # or pass --contact
 python recon.py <domain>
-# -> out/<domain>.html
+# -> <domain>.html, next to recon.py
 python recon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
 ```
 
@@ -37,7 +37,7 @@ path, port, and leading `www.` are stripped.
 | Option | Default | Purpose |
 |---|---|---|
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
-| `--out-dir` | `out/` next to `recon.py` | Where reports are written. Runtime output, gitignored |
+| `--out-dir` | `OUTPUT_DIR` in `recon.py` | Where reports are written for this run. Overrides the setting below |
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
 | `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `rdap`, `dns`, `asn` |
 
@@ -49,6 +49,23 @@ path, port, and leading `www.` are stripped.
 
 Environment variables: `RECON_CONTACT` (User-Agent contact) and
 `RECON_DOH_URL` (DNS-over-HTTPS resolver; Cloudflare by default).
+
+## Report location
+
+Reports are written next to `recon.py` by default. To change that, edit
+the settings block at the top of `recon.py`:
+
+```python
+OUTPUT_DIR = ""                   # default: next to recon.py
+OUTPUT_DIR = "~/recon-reports"    # absolute, or ~
+OUTPUT_DIR = "reports"            # relative to recon.py's folder
+```
+
+`--out-dir` overrides the setting for one run. Reports are never
+committed: `.gitignore` excludes every `.html` file in this folder except
+the template, plus `out/` and `reports/`. If a report lands somewhere in a
+git repo that isn't ignored, the CLI prints a warning so you don't commit
+it by accident.
 
 ## Data sources
 

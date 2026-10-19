@@ -1,5 +1,10 @@
-# Generated reports: runtime output, not part of the tool
+# Generated reports: runtime output, never committed. Reports are written
+# next to recon.py by default (OUTPUT_DIR in recon.py changes that), so
+# ignore every .html file here except the report template.
+*.html
+!recon/templates/*.html
 out/
+reports/
 
 # Python
 __pycache__/

@@ -7,6 +7,7 @@ Q4) and include hostile values to check escaping.
 """
 import io
 import re
+import subprocess
 from datetime import date, datetime, timedelta, timezone
 import sys
 import tempfile
@@ -1058,6 +1059,34 @@ class CliTests(unittest.TestCase):
             path = Path(out.strip())
             self.assertEqual(path.name, "example.com.html")
             self.assertIn("Example Corp", path.read_text())
+
+    def test_default_out_dir_is_program_dir(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "recon_cli", Path(__file__).resolve().parents[1] / "recon.py")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        prog = Path(__file__).resolve().parents[1]
+        self.assertEqual(cli.default_out_dir(""), prog)
+        self.assertEqual(cli.default_out_dir("reports"), prog / "reports")
+        self.assertEqual(cli.default_out_dir("/tmp/x"), Path("/tmp/x").resolve())
+        self.assertEqual(cli.default_out_dir("~/r"), Path.home() / "r")
+
+    def test_reports_are_gitignored(self):
+        """Reports written next to recon.py must never be picked up by git."""
+        prog = Path(__file__).resolve().parents[1]
+        try:
+            res = subprocess.run(["git", "-C", str(prog), "check-ignore", "--no-index", "-v",
+                                  "sony.com.html", "out/x.html", "reports/x.html",
+                                  "recon/templates/report.html"],
+                                 capture_output=True, text=True, timeout=5)
+        except OSError:
+            self.skipTest("git not installed")
+        if res.returncode == 128:
+            self.skipTest("not in a git checkout")
+        ignored = {line.split("\t")[-1] for line in res.stdout.splitlines()
+                   if not line.split("\t")[0].split(":")[-1].startswith("!")}
+        self.assertEqual(ignored, {"sony.com.html", "out/x.html", "reports/x.html"})
 
     def test_light_flag(self):
         with tempfile.TemporaryDirectory() as d, \
