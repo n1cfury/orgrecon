@@ -1,0 +1,11 @@
+# Generated reports: runtime output, not part of the tool
+out/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local env / secrets (API keys later: Shodan etc.)
+.env

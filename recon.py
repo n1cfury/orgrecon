@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """company-recon: domain -> business, financial and infosec recon -> standalone HTML report.
 
-Usage: python recon.py <domain> [--contact <email>] [--out-dir out] [--skip <source> ...]
+Usage: python recon.py <domain> [--light] [--contact <email>] [--out-dir out] [--skip <source> ...]
 """
 from __future__ import annotations
 
 import argparse
 import os
 import sys
+from pathlib import Path
 
 from recon.collectors import CollectorError
 from recon.pipeline import OPTIONAL_SOURCES, build_report
 from recon.normalize import InvalidDomainError, normalize_domain
 from recon.render import write_report
 
+# Reports go next to this script, not the caller's cwd, so running from a
+# parent repo doesn't scatter out/ folders outside the ignored path.
+DEFAULT_OUT_DIR = Path(__file__).resolve().parent / "out"
 EXIT_BAD_INPUT = 2
 EXIT_SOURCE_ERROR = 3
 
@@ -24,9 +28,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("domain", help='e.g. example.com, www.example.com, or "https://www.example.com/path"')
     ap.add_argument("--contact", default=os.environ.get("RECON_CONTACT"),
                     help="contact info for the User-Agent (default: $RECON_CONTACT)")
-    ap.add_argument("--out-dir", default="out", help="output directory (default: out)")
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR),
+                    help="output directory (default: out/ next to recon.py)")
     ap.add_argument("--skip", action="append", default=[], choices=OPTIONAL_SOURCES,
                     help="skip a source (repeatable), e.g. --skip sec --skip asn")
+    ap.add_argument("--light", action="store_true",
+                    help="use the Wikipedia infobox instead of SEC EDGAR (1 request instead of ~30)")
     args = ap.parse_args(argv)
 
     try:
@@ -36,7 +43,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_BAD_INPUT
 
     try:
-        result = build_report(domain, contact=args.contact, skip=set(args.skip))
+        result = build_report(domain, contact=args.contact, skip=set(args.skip),
+                              light=args.light)
     except CollectorError as exc:  # defensive: pipeline catches per source
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_SOURCE_ERROR

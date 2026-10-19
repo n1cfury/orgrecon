@@ -1,8 +1,11 @@
-"""SEC EDGAR collector (XBRL companyfacts). Optional source.
+"""SEC EDGAR collector. Optional source; only US SEC filers have data.
 
-Gives fresher annual revenue / operating income than Wikidata, plus
-quarterly net income for the earnings trend. Only US SEC filers have data.
-Any failure here is non-fatal: the pipeline falls back to Wikidata figures.
+- submissions: industry (SIC), HQ, listings, filer details  (edgar_profile)
+- Forms 3/4: current officers and directors                  (edgar_profile)
+- XBRL companyfacts: annual revenue / operating income, quarterly net
+  income for the earnings trend, and dei headcount when tagged (this file)
+- latest 10-K text: headcount fallback                       (edgar_profile)
+Any failure is non-fatal to the report: the pipeline falls back to Wikidata.
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ from typing import Any
 
 import requests
 
+from recon.collectors import CollectorError
+from recon.collectors import edgar_profile as profile
 from recon.http import get_json, user_agent, warn_no_contact
 
 SOURCE_NAME = "SEC EDGAR"
@@ -42,21 +47,49 @@ _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 
 
 def collect(cik: str | None, ticker: str | None = None, contact: str | None = None,
-            session: requests.Session | None = None) -> dict[str, Any]:
-    """Return {"source": {...}, "cik": str, "financials": {...}}.
+            session: requests.Session | None = None, today: date | None = None) -> dict[str, Any]:
+    """Return {"source", "cik", "profile", "officers", "headcount", "financials", "notes"}.
 
-    Needs a CIK, or a US ticker to resolve one. Raises CollectorError on
-    network/HTTP failure; returns financials=None if nothing usable.
+    Needs a CIK, or a US ticker to resolve one. The submissions index is
+    required (CollectorError if unreachable); everything after it is
+    best-effort and reports problems in `notes` instead of raising.
     """
     warn_no_contact(contact)
     session = session or requests.Session()
     ua = user_agent(contact)
+    out: dict[str, Any] = {"source": _source(), "cik": None, "profile": None, "officers": [],
+                           "headcount": None, "financials": None, "notes": []}
     if not cik and ticker:
         cik = resolve_cik(ticker, session, ua)
     if not cik:
-        return {"source": _source(), "cik": None, "financials": None}
-    data = get_json(session, FACTS_URL.format(cik=cik), ua=ua, source=SOURCE_NAME)
-    return {"source": _source(), "cik": cik, "financials": parse_companyfacts(data)}
+        return out
+    out["cik"] = cik
+
+    subs = get_json(session, profile.SUBMISSIONS_URL.format(cik=cik), ua=ua, source=SOURCE_NAME)
+    out["profile"] = profile.parse_submissions(subs, cik)
+    filings = profile.recent_filings(subs)
+
+    facts = None
+    try:
+        facts = get_json(session, FACTS_URL.format(cik=cik), ua=ua, source=SOURCE_NAME)
+        out["financials"] = parse_companyfacts(facts)
+    except CollectorError as exc:
+        if "404" not in str(exc):          # 404 = filer has no XBRL data
+            out["notes"].append(f"{exc} (XBRL financials)")
+
+    try:
+        out["officers"], notes = profile.insiders(cik, filings, session, ua, today=today)
+        out["notes"] += notes
+    except CollectorError as exc:
+        out["notes"].append(f"{exc} (insider filings)")
+
+    out["headcount"] = profile.headcount_from_xbrl(facts) if facts else None
+    if not out["headcount"]:
+        try:
+            out["headcount"] = profile.headcount_from_10k(cik, filings, session, ua)
+        except CollectorError as exc:
+            out["notes"].append(f"{exc} (10-K headcount)")
+    return out
 
 
 def resolve_cik(ticker: str, session: requests.Session, ua: str) -> str | None:

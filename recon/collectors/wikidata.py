@@ -1,8 +1,16 @@
 """Wikidata SPARQL collector.
 
-One query finds items whose official website (P856) exactly matches a URL
-variant of the domain and pulls all report fields. OPTIONAL multi-value
-fields multiply rows; grouping/dedup happens in Python (_group_rows).
+One query finds items whose official website (P856) is on the domain and
+pulls all report fields. Two ways in, UNIONed:
+- exact: P856 equals one of 8 URL variants (https/http, www, slash);
+- host: a full-text search for the domain's name, kept only when P856's
+  host is the domain. This catches companies listed under a locale path
+  (Sony Group: https://www.sony.com/en/), which an exact match misses.
+Deep-path matches (a product page, an executive's bio) are dropped; the
+rest are ranked by sitelink count, so a heavily linked parent wins over a
+stray item that happens to list the bare domain.
+OPTIONAL multi-value fields multiply rows; grouping/dedup happens in
+Python (_group_rows).
 """
 from __future__ import annotations
 
@@ -10,6 +18,7 @@ import calendar
 import re
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -29,10 +38,27 @@ SELECT ?item ?itemLabel ?itemDescription
        ?inception ?inceptionPrecision
        ?hq ?hqLabel
        ?ceo ?ceoLabel ?chair ?chairLabel ?founder ?founderLabel
-       ?article
+       ?article ?site ?sitelinks
 WHERE {
-  VALUES ?site { %(values)s }
-  ?item wdt:P856 ?site .
+  {
+    SELECT DISTINCT ?item ?site WHERE {
+      {
+        VALUES ?site { %(values)s }
+        ?item wdt:P856 ?site .
+      } UNION {
+        SERVICE wikibase:mwapi {
+          bd:serviceParam wikibase:endpoint "www.wikidata.org" ;
+                          wikibase:api "Search" ;
+                          mwapi:srsearch "haswbstatement:P856 %(term)s" ;
+                          mwapi:srlimit "50" .
+          ?item wikibase:apiOutputItem mwapi:title .
+        }
+        ?item wdt:P856 ?site .
+        FILTER(REGEX(STR(?site), "%(host_re)s", "i"))
+      }
+    }
+  }
+  OPTIONAL { ?item wikibase:sitelinks ?sitelinks . }
   OPTIONAL { ?item wdt:P31 ?type . }
   OPTIONAL { ?item wdt:P414 ?exchange . }
   OPTIONAL { ?item wdt:P452 ?industry . }
@@ -111,9 +137,36 @@ _MULTI = {
 _PEOPLE = (("ceo", "CEO"), ("chair", "Chair"), ("founder", "Founder"))
 
 
+# Second-level labels that aren't the brand: sony.co.jp -> "sony".
+_GENERIC_SLD = {"co", "com", "net", "org", "ac", "gov", "edu", "ne", "or", "go", "gv", "ltd", "plc"}
+
+# Paths that are still "the company's home page" when P856 carries them.
+_HOME_PATH = re.compile(r"^/(?:[a-z]{2}(?:[-_][a-z]{2,4})?|global|corporate|home|index\.html?|"
+                        r"[a-z]{2}(?:[-_][a-z]{2})?/(?:home|index\.html?))/?$", re.I)
+
+
+def search_term(domain: str) -> str:
+    labels = domain.split(".")[:-1]
+    while len(labels) > 1 and labels[-1] in _GENERIC_SLD:
+        labels.pop()
+    return labels[-1].replace("-", " ")
+
+
 def build_query(domain: str) -> str:
+    # domain is normalized ([a-z0-9.-] only), so it's safe in SPARQL literals.
     values = " ".join(f"<{u}>" for u in url_variants(domain))
-    return QUERY_TEMPLATE % {"values": values}
+    host_re = r"^https?://(www\\.)?" + domain.replace(".", r"\\.") + r"([/?#:]|$)"
+    return QUERY_TEMPLATE % {"values": values, "term": search_term(domain), "host_re": host_re}
+
+
+def site_rank(site: str | None) -> int:
+    """2 = site root, 1 = locale/home path, 0 = deep link (not the company)."""
+    if not site:
+        return 2
+    path = urlsplit(site).path
+    if path in ("", "/"):
+        return 2
+    return 1 if _HOME_PATH.match(path) else 0
 
 
 def build_facts_query(qid: str) -> str:
@@ -148,7 +201,7 @@ def parse_response(domain: str, data: dict) -> dict[str, Any]:
     items = _group_rows(rows)
     result = {
         "domain": domain,
-        "found": bool(items),
+        "found": False,
         "source": {
             "name": SOURCE_NAME,
             "url": ENDPOINT,
@@ -160,7 +213,12 @@ def parse_response(domain: str, data: dict) -> dict[str, Any]:
     if not items:
         return result
 
-    ranked = sorted(items.values(), key=lambda it: (-_score(it), _qnum(it["id"])))
+    items = {q: it for q, it in items.items() if it["site_rank"] > 0}
+    if not items:
+        return result
+    result["found"] = True
+    ranked = sorted(items.values(),
+                    key=lambda it: (-it["sitelinks"], -_score(it), _qnum(it["id"])))
     best = ranked[0]
     result["record"] = _to_record(best)
     result["other_matches"] = [
@@ -198,7 +256,12 @@ def _group_rows(rows: list[dict]) -> dict[str, dict]:
             "people": {},                          # (qid, role) -> label
             "inception": {},                       # value -> precision
             "article": None,
+            "site_rank": 0, "sitelinks": 0,
         })
+        it["site_rank"] = max(it["site_rank"], site_rank(_val(row, "site")))
+        sl = _val(row, "sitelinks")
+        if sl and sl.isdigit():
+            it["sitelinks"] = max(it["sitelinks"], int(sl))
         for src, dest in _MULTI.items():
             ref = _val(row, src)
             if ref:

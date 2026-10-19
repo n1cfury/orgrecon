@@ -17,6 +17,13 @@
   - Add `"shodan"` to `OPTIONAL_SOURCES` in `pipeline.py` so `--skip shodan`
     works.
 
+## Backlog
+
+- [ ] Paid enrichment APIs (People Data Labs, Crunchbase, etc.) for private
+  companies. Revisit once the tool runs in a browser
+- [ ] SEC: list executive officers from the 10-K's "Information about our
+  Executive Officers" section, to catch officers who haven't filed a Form 4
+
 ## Later (from the original brief)
 
 - [ ] crt.sh / Certificate Transparency: subdomain discovery

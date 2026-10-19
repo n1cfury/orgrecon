@@ -72,6 +72,7 @@
   table.kv th { width: 30%; padding-right: 12px; }
   h3.gap { margin-top: 18px; }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+  .quote { font-style: italic; }
   .small { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .flag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 13px; font-weight: 600; }
   .flag.good { background: var(--good-bg); color: var(--good-ink); }
@@ -88,6 +89,7 @@
 </head>
 <body>
 <main>
+{% macro yoy(t) %}{% if t == "increase" %} <span class="up" title="Up year over year">▲</span>{% elif t == "decrease" %} <span class="down" title="Down year over year">▼</span>{% endif %}{% endmacro %}
 {% macro dash() %}<span class="empty">—</span>{% endmacro %}
 {% macro link(text, url) %}{% set u = url | safe_url %}{% if u %}<a href="{{ u }}" rel="noopener noreferrer">{{ text }}</a>{% else %}{{ text }}{% endif %}{% endmacro %}
 {% if r.business %}
@@ -105,15 +107,25 @@
         {% if rec.type.instance_of %}<div>{% for t in rec.type.instance_of %}<span class="tag">{{ t }}</span>{% endfor %}</div>{% endif %}
       </td></tr>
       <tr><th>Industry</th><td>
-        {% if rec.industry %}{% for i in rec.industry %}<span class="tag">{{ i }}</span>{% endfor %}{% else %}{{ dash() }}{% endif %}
+        {% if rec.sic %}<div><strong>{{ rec.sic.description or "SIC" }}</strong> <span class="role">SIC {{ rec.sic.code }}</span></div>{% endif %}
+        {% if rec.industry %}<div>{% for i in rec.industry %}<span class="tag">{{ i }}</span>{% endfor %}</div>{% elif not rec.sic %}{{ dash() }}{% endif %}
       </td></tr>
       <tr><th>Company size</th><td>
-        {% if rec.size %}<strong>{{ rec.size.band }}</strong> · {{ rec.size.employees | num }} employees{% if rec.size.as_of %} <span class="role">(as of {{ rec.size.as_of }})</span>{% endif %}{% else %}{{ dash() }}{% endif %}
+        {% if rec.size %}<strong>{{ rec.size.band }}</strong> · {{ rec.size.employees | num }} employees{% if rec.size.as_of %} <span class="role">(as of {{ rec.size.as_of }})</span>{% endif %}
+        <div class="role">Source: {{ link(rec.size.source, rec.size.url) }}</div>
+        {% if rec.size.evidence %}<div class="small quote">“{{ rec.size.evidence }}”</div>{% endif %}
+        {% else %}{{ dash() }}{% endif %}
       </td></tr>
       <tr><th>Founded</th><td>{{ rec.founded or dash() }}</td></tr>
       <tr><th>Headquarters</th><td>
-        {% if rec.headquarters %}{{ rec.headquarters | join("; ") }}{% else %}{{ dash() }}{% endif %}
+        {% if rec.headquarters %}{{ rec.headquarters | join("; ") }}{% if rec.headquarters_source %} <span class="role">({{ rec.headquarters_source }})</span>{% endif %}{% else %}{{ dash() }}{% endif %}
       </td></tr>
+      {% if rec.sec %}
+      <tr><th>SEC registration</th><td>
+        {{ link("CIK " ~ rec.sec.cik, rec.sec.url) }}
+        <div class="role">{% for x in [rec.sec.category, ("Incorporated: " ~ rec.sec.incorporated) if rec.sec.incorporated else none, ("FY ends " ~ rec.sec.fiscal_year_end) if rec.sec.fiscal_year_end else none] if x %}{{ x }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+      </td></tr>
+      {% endif %}
       <tr><th>Key people</th><td>
         {% if rec.key_people %}
         <ul>
@@ -121,6 +133,7 @@
           <li>{{ link(p.name, p.url) }} <span class="role">— {{ p.role }}</span></li>
         {% endfor %}
         </ul>
+        {% if rec.people_note %}<p class="note">{{ rec.people_note }}</p>{% endif %}
         {% else %}{{ dash() }}{% endif %}
       </td></tr>
     </table>
@@ -152,24 +165,26 @@
       </td></tr>
       {% for label, m in [("Revenue", f.revenue), ("Operating income", f.operating_income)] %}
       <tr><th>{{ label }}</th><td>
-        {% if m %}<strong>{{ m.value | money(m.currency) }}</strong>{% if m.period %} <span class="role">{{ m.period }}</span>{% endif %}<div class="role">Source: {{ m.source }}</div>{% else %}{{ dash() }}{% endif %}
+        {% if m %}<strong>{{ m.value | money(m.currency) }}</strong>{% if m.period %} <span class="role">{{ m.period }}</span>{% endif %}{{ yoy(m.get("trend")) }}<div class="role">Source: {{ m.source }}</div>{% else %}{{ dash() }}{% endif %}
       </td></tr>
       {% endfor %}
       <tr><th>Employees</th><td>
         {% if f.employees %}<strong>{{ f.employees.value | num }}</strong>{% if f.employees.as_of %} <span class="role">as of {{ f.employees.as_of }}</span>{% endif %}{% else %}{{ dash() }}{% endif %}
       </td></tr>
-      <tr><th>Quarterly earnings</th><td>
-        {% set e = f.earnings %}
+      {% set e = f.earnings %}
+      {% set annual = e and e.get("kind") == "annual" %}
+      <tr><th>{{ "Annual earnings" if annual else "Quarterly earnings" }}</th><td>
         {% if e %}
           {% if e.trend == "increase" %}<span class="up">▲ Increase</span>
           {% elif e.trend == "decrease" %}<span class="down">▼ Decrease</span>
           {% elif e.trend == "flat" %}<strong>Flat</strong>
-          {% else %}<span class="role">Trend unavailable (no adjacent prior quarter)</span>{% endif %}
+          {% else %}<span class="role">Trend unavailable (no adjacent prior {{ "year" if annual else "quarter" }})</span>{% endif %}
           <ul class="role">
             <li>Current: {{ e.latest.value | money(e.currency) }} · {{ e.latest.label }}{% if e.latest.derived %} (derived: FY − 9 mo){% endif %}</li>
             {% if e.previous %}<li>Previous: {{ e.previous.value | money(e.currency) }} · {{ e.previous.label }}{% if e.previous.derived %} (derived: FY − 9 mo){% endif %}</li>{% endif %}
           </ul>
-          <div class="role">{{ e.metric }} · Source: {{ e.source }}</div>
+          <div class="role">{{ e.metric }}{% if annual %}, year over year{% endif %} · Source: {{ e.source }}</div>
+        {% elif r.mode == "light" %}{{ dash() }} <span class="role">Light mode: SEC quarterly filings not queried</span>
         {% else %}{{ dash() }} <span class="role">No SEC quarterly filings available</span>{% endif %}
       </td></tr>
     </table>
@@ -281,6 +296,7 @@
     <dl>
       <dt>Queried domain</dt><dd>{{ r.domain }}</dd>
       <dt>Generated</dt><dd>{{ r.generated_at }}</dd>
+      {% if r.mode == "light" %}<dt>Mode</dt><dd>Light: Wikipedia infobox used instead of SEC EDGAR</dd>{% endif %}
       {% for s in r.sources %}
       <dt>Source</dt><dd>{{ s.name }} ({{ s.url }}) · retrieved {{ s.retrieved_at }}</dd>
       {% endfor %}

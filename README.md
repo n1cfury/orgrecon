@@ -3,8 +3,9 @@
 Give it a company domain. It writes a standalone HTML report with three
 sections:
 
-- **Business info**: name, type, industry, company size, founding date,
-  HQ, key people, and a table of likely regulations.
+- **Business info**: name, type, industry (including the SEC SIC code),
+  company size, founding date, HQ, SEC registration, key people, and a
+  table of likely regulations.
 - **Financials** (public companies only): trading symbol, revenue,
   operating income, employee count, and the quarterly earnings trend.
   Private companies get "Private company, limited information is
@@ -27,6 +28,7 @@ pip install -r requirements.txt
 export RECON_CONTACT="<your-email>"     # or pass --contact
 python recon.py <domain>
 # -> out/<domain>.html
+python recon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
 ```
 
 The domain can be a bare domain, a `www.` host, or a full URL. The scheme,
@@ -35,8 +37,9 @@ path, port, and leading `www.` are stripped.
 | Option | Default | Purpose |
 |---|---|---|
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
-| `--out-dir` | `out` | Where reports are written |
-| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `rdap`, `dns`, `asn` |
+| `--out-dir` | `out/` next to `recon.py` | Where reports are written. Runtime output, gitignored |
+| `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
+| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
 |---|---|
@@ -52,7 +55,8 @@ Environment variables: `RECON_CONTACT` (User-Agent contact) and
 | Source | Hosts | Used for |
 |---|---|---|
 | Wikidata SPARQL | `query.wikidata.org` | Identity, business fields, ticker, CIK, employee count, fallback financials |
-| SEC EDGAR XBRL | `data.sec.gov`, `www.sec.gov` | Latest fiscal-year revenue and operating income, quarterly net income |
+| SEC EDGAR | `data.sec.gov`, `www.sec.gov` | US public companies: SIC industry, HQ, listings, filer details, current officers/directors, headcount, revenue, operating income, quarterly net income |
+| Wikipedia | `en.wikipedia.org` | Infobox of the article Wikidata links: key people, industry, products, HQ, listings, revenue, operating income, net income, headcount. Light mode, and the fallback for non-US companies |
 | RDAP | `data.iana.org`, plus the TLD registry's RDAP server | Registrar and WHOIS data |
 | DNS over HTTPS | `$RECON_DOH_URL` (default `cloudflare-dns.com`) | DNS records, email posture |
 | Team Cymru IP-to-ASN | queried as DNS through the same DoH resolver | IP-to-ASN mapping |
@@ -62,12 +66,46 @@ Environment variables: `RECON_CONTACT` (User-Agent contact) and
   of the report still renders. The InfoSec section depends only on the
   domain, so it still runs when Wikidata has no match or is down. ASN
   lookups need the IPs from DNS, so they're skipped when DNS fails.
-- **Wikidata matching:** the domain must equal the item's official website
-  (P856) under one of 8 URL variants. A second query, run only for the
-  matched item, fetches the dated facts.
+- **Wikidata matching:** an item matches when its official website (P856)
+  is on the domain: either exactly (8 URL variants), or found by a
+  full-text search for the domain's name whose P856 host is the domain.
+  The second path catches companies listed under a locale path, like Sony
+  Group's `https://www.sony.com/en/`. Root and locale paths (`/`, `/en/`,
+  `/en-us/`, `/global/`) count; deep links such as a product page or an
+  executive's bio don't. Matches are ranked by Wikipedia sitelink count, so
+  a heavily linked parent beats a stray item that lists the bare domain.
+  A second query, run only for the matched item, fetches the dated facts.
+- **Wikipedia infobox:** one request for the rendered lead section of the
+  English article Wikidata links. It's fetched in `--light` mode, or when
+  SEC is missing current revenue, officers, or headcount. That covers
+  non-US companies with no EDGAR data, and foreign filers, which file
+  20-F instead of 10-K and are exempt from Forms 3/4. Precedence:
+
+  | Field | Order |
+  |---|---|
+  | Revenue, operating income | Newest fiscal year among SEC, Wikipedia, Wikidata. SEC wins ties |
+  | Headcount | SEC, then the newer of Wikipedia and Wikidata |
+  | Key people | SEC officers, then Wikipedia key people. Founders from Wikidata and Wikipedia are always kept |
+  | HQ | SEC, then Wikipedia, then Wikidata |
+  | Earnings trend | SEC quarterly net income, else Wikipedia annual net income and its year-over-year arrow |
+
+  Industry and products from the infobox also feed the regulations table.
 - **SEC lookup:** the CIK comes from Wikidata P5531. If that's missing, the
   US ticker is resolved through SEC's ticker list. Only US SEC filers have
-  EDGAR data.
+  EDGAR data. For those companies SEC takes priority over Wikidata, because
+  filings are mandatory and current:
+
+  | Field | SEC source | Fallback |
+  |---|---|---|
+  | Industry | SIC code from the submissions index | Wikidata industry tags (shown alongside) |
+  | HQ | Business address on file | Wikidata |
+  | Key people | Forms 3/4 from the last 18 months: officer titles and director flags | Wikidata founders are always kept; its CEO/chair entries are dropped when SEC has officers |
+  | Headcount | XBRL `dei:EntityNumberOfEmployees` if tagged, else a pattern match in the latest 10-K's Human Capital section. The matched sentence is shown as evidence | Wikidata |
+
+  Each SEC step fails independently. Losing the 10-K or the insider
+  filings doesn't cost you the financials. Requests are throttled to stay
+  under SEC's 10 requests/second limit; a full run is about 30 SEC calls
+  and takes a few seconds.
 - **Quarterly earnings** means net income for the latest quarter compared
   with the quarter before it, shown as Increase or Decrease. Fiscal Q4 is
   rarely filed on its own, so when it's missing it's computed as full year
@@ -115,6 +153,8 @@ recon/normalize.py            domain cleanup/validation
 recon/http.py                 shared GET+retry, User-Agent
 recon/collectors/wikidata.py  identity, business, fallback financials
 recon/collectors/edgar.py     SEC financials
+recon/collectors/edgar_profile.py  SEC profile, Forms 3/4 officers, 10-K headcount
+recon/collectors/wikipedia.py infobox: light mode + non-US fallback
 recon/collectors/rdap.py      registrar / WHOIS
 recon/collectors/dns.py       DoH resolver, records, email posture
 recon/collectors/asn.py       IP -> ASN via Team Cymru
@@ -144,8 +184,22 @@ company.
   won't match. Subdomains are queried as-is.
 - **Public/Private is a heuristic.** "Public" means Wikidata lists a stock
   exchange.
-- **Non-US public companies** don't have SEC data. They show Wikidata
-  revenue and operating income where available, and no quarterly trend.
+- **Headcount from 10-K text is a pattern match.** Check the quoted
+  evidence; an odd phrasing can pick up the wrong number or nothing.
+- **Insider list = people who filed Forms 3/4 recently.** An officer who
+  hasn't traded or filed in 18 months won't appear, and someone who left
+  recently may still show. Names are converted from EDGAR's
+  "LAST FIRST MIDDLE" format, which can misorder multi-word surnames.
+- **Non-US public companies** don't have SEC data. They use the Wikipedia
+  infobox and Wikidata, so they get an annual trend, not a quarterly one.
+- **Wikipedia infobox values are editor-maintained free text.** Parsing
+  covers common currency formats (`US$`, `¥`, `€`, `CHF 89.5 billion`,
+  `crore`) and layouts, but an unusual one is skipped rather than guessed.
+  Each value shows its fiscal year.
+- **A wrong Wikidata website can't be fixed by matching.** For example,
+  toyota.co.jp matches the "WiLL" brand, because Toyota itself lists
+  `global.toyota`. Query the domain the company lists, or check
+  "Other matches".
 - **Wikidata figures can be stale or missing**, especially for smaller
   companies. Each value shows its "as of" date and source.
 - Regulation matching only sees the industry labels Wikidata has.
@@ -164,6 +218,8 @@ python recon.py https://www.<domain>/<path>     # URL normalizes
 python recon.py <private-company-domain>        # private-company message
 python recon.py <nonexistent-domain>            # "no record found" report
 python recon.py "not a domain"; echo $?         # error, exit 2
-python recon.py <domain> --skip sec             # Wikidata-only financials
+python recon.py <domain> --skip sec --skip wikipedia  # Wikidata-only financials
+python recon.py <domain> --light                # Wikipedia instead of SEC
+python recon.py sony.com                        # non-US: locale-path match, Wikipedia fallback
 python recon.py <domain> --skip wikidata        # InfoSec section only
 ```

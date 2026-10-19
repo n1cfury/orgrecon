@@ -9,6 +9,7 @@ is untouched unless the new data needs new fields on the page.
 - wikidata.collect(domain) -> {"domain", "found", "source", "record", "other_matches"}
   record also carries "facts" (listings, CIK, employees, revenue, op income).
 - edgar.collect(cik, ticker) -> {"source", "cik", "financials"}
+- wikipedia.collect(article_url) -> {"source", "title", "url", "infobox"}
 - rdap.collect(domain) -> {"source", "available", "domain", "whois", "reason"?}
 - dns.collect(domain) -> {"source", "records", "email", "verification_tokens", "ips"}
 - asn.collect(ips, resolver) -> {"source", "asns", "unmapped", "truncated"}

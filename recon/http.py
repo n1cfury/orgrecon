@@ -11,6 +11,12 @@ from recon import __version__
 from recon.collectors import CollectorError
 
 TIMEOUT = 15
+MAX_TEXT_BYTES = 20 * 1024 * 1024   # cap for HTML documents (10-K filings can be large)
+
+# Minimum seconds between requests per host. SEC's fair-access policy is
+# 10 req/s; stay under it. Tests set this to {} to run fast.
+MIN_INTERVAL = {"data.sec.gov": 0.15, "www.sec.gov": 0.15}
+_last_request: dict[str, float] = {}
 
 
 def user_agent(contact: str | None) -> str:
@@ -33,12 +39,44 @@ def warn_no_contact(contact: str | None) -> None:
               "block you.", file=sys.stderr)
 
 
+def _throttle(host: str | None) -> None:
+    gap = MIN_INTERVAL.get(host or "")
+    if not gap:
+        return
+    wait = _last_request.get(host, 0.0) + gap - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_request[host] = time.monotonic()
+
+
 def get_json(session: requests.Session, url: str, *, ua: str, source: str,
              params: dict | None = None, accept: str = "application/json") -> dict:
+    resp = _get(session, url, ua=ua, source=source, params=params, accept=accept)
+    try:
+        return resp.json()
+    except ValueError:
+        raise CollectorError(f"{source} returned a non-JSON response") from None
+
+
+def get_text(session: requests.Session, url: str, *, ua: str, source: str,
+             accept: str = "text/html,application/xml,text/xml,*/*") -> str:
+    """GET a document as text, refusing anything over MAX_TEXT_BYTES."""
+    resp = _get(session, url, ua=ua, source=source, accept=accept)
+    content = getattr(resp, "content", None)
+    if content is None:
+        content = (resp.text or "").encode("utf-8")
+    if len(content) > MAX_TEXT_BYTES:
+        raise CollectorError(f"{source}: document too large ({len(content) // 1_048_576} MB)")
+    return content.decode(getattr(resp, "encoding", None) or "utf-8", errors="replace")
+
+
+def _get(session: requests.Session, url: str, *, ua: str, source: str,
+         params: dict | None = None, accept: str = "application/json"):
     host = urlsplit(url).hostname
     headers = {"User-Agent": ua, "Accept": accept}
     last_err = "unknown error"
     for attempt in range(2):  # initial try + one retry
+        _throttle(host)
         try:
             resp = session.get(url, params=params, headers=headers, timeout=TIMEOUT)
         except (requests.Timeout, requests.ConnectionError) as exc:
@@ -58,10 +96,7 @@ def get_json(session: requests.Session, url: str, *, ua: str, source: str,
             raise CollectorError(f"{source}: not found (HTTP 404)")
         if resp.status_code != 200:
             raise CollectorError(f"{source} query failed: HTTP {resp.status_code}")
-        try:
-            return resp.json()
-        except ValueError:
-            raise CollectorError(f"{source} returned a non-JSON response") from None
+        return resp
     raise CollectorError(f"{source} query failed after retry: {last_err}")
 
 

@@ -15,7 +15,7 @@ RULES: list[dict[str, Any]] = [
                   "health maintenance organization", "managed care", "telehealth",
                   "health services", "health system", "pharmacy"]},
     {"name": "FDA 21 CFR", "full": "FDA regulations (Part 820 QMSR, Part 11 e-records)",
-     "keywords": ["medical device", "medical equipment", "medical technology",
+     "keywords": ["medical device", "medical devices", "medical equipment", "medical technology",
                   "pharmaceutical", "biotechnology", "biopharmaceutical", "drug"]},
     {"name": "FERPA", "full": "Family Educational Rights and Privacy Act",
      "keywords": ["education", "educational", "university", "college", "school",
@@ -35,6 +35,18 @@ RULES: list[dict[str, Any]] = [
                   "military"]},
 ]
 
+# SIC code ranges per rule (inclusive). SIC is the SEC's official industry
+# code for every filer, so this is checked before the keyword rules.
+SIC_RULES: dict[str, list[tuple[int, int]]] = {
+    "HIPAA": [(8000, 8099), (6324, 6324), (5912, 5912)],   # health services, health plans, drug stores
+    "FDA 21 CFR": [(2833, 2836), (3841, 3845), (3851, 3851), (5047, 5047), (5122, 5122)],
+    "FERPA": [(8200, 8299)],
+    "GLBA": [(6000, 6399), (6411, 6411), (6700, 6799)],    # banks, credit, brokers, insurance
+    "PCI DSS": [(5200, 5999), (7011, 7011), (4512, 4512), (4724, 4724), (7389, 7389)],
+    "NERC CIP": [(4911, 4911), (4931, 4931), (4991, 4991)],
+    "CMMC / DFARS": [(3720, 3729), (3760, 3769), (3795, 3795), (3812, 3812), (3480, 3489)],
+}
+
 US_EXCHANGE = re.compile(r"nasdaq|new york stock exchange|\bnyse\b|cboe", re.I)
 
 
@@ -46,10 +58,15 @@ _COMPILED = [(r, [(k, _rx(k)) for k in r["keywords"]]) for r in RULES]
 
 
 def assess(texts: list[str], *, public: bool, exchanges: list[str],
-           sec_filer: bool) -> list[dict[str, str]]:
+           sec_filer: bool, sic: dict | None = None) -> list[dict[str, str]]:
     haystack = [t for t in texts if t]
     out = []
+    code = int(sic["code"]) if sic and str(sic.get("code", "")).isdigit() else None
     for rule, patterns in _COMPILED:
+        if code is not None and any(lo <= code <= hi for lo, hi in SIC_RULES.get(rule["name"], [])):
+            label = f"SIC {code}" + (f": {sic['description']}" if sic.get("description") else "")
+            out.append({"name": rule["name"], "full": rule["full"], "reason": label})
+            continue
         for kw, rx in patterns:
             hit = next((t for t in haystack if rx.search(t)), None)
             if hit:

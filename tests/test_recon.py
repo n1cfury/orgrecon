@@ -6,7 +6,8 @@ multiplication, parent/subsidiary matches, duplicate filings, unreported
 Q4) and include hostile values to check escaping.
 """
 import io
-from datetime import date
+import re
+from datetime import date, datetime, timedelta, timezone
 import sys
 import tempfile
 import unittest
@@ -18,11 +19,15 @@ import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from recon import http as recon_http  # noqa: E402
 from recon import regulations  # noqa: E402
+from recon.collectors import edgar_profile  # noqa: E402
 from recon.collectors import CollectorError, asn, dns, edgar, rdap, wikidata  # noqa: E402
 from recon.normalize import InvalidDomainError, normalize_domain, url_variants  # noqa: E402
 from recon.pipeline import build_report  # noqa: E402
 from recon.render import _money, render_report  # noqa: E402
+
+recon_http.MIN_INTERVAL = {}   # no SEC throttling in tests
 
 WD = "http://www.wikidata.org/entity/"
 CIK = "0000999999"
@@ -178,11 +183,124 @@ def doh_answer(zone, name, rtype):
                                    for d in zone[name].get(rtype, [])]}
 
 
+# ---------------------------------------------------------- SEC fixtures --
+# Dates are relative to "now" so the 18-month insider window keeps working.
+def _ago(days):
+    return (datetime.now(timezone.utc).date() - timedelta(days=days)).isoformat()
+
+
+def form4_xml(owner, name, title="", officer=True, director=False, ten=False,
+              issuer="0000999999"):
+    def b(v):
+        return "1" if v else "0"
+    return f"""<?xml version="1.0"?>
+<ownershipDocument>
+  <documentType>4</documentType>
+  <issuer><issuerCik>{issuer}</issuerCik><issuerName>EXAMPLE CORP</issuerName></issuer>
+  <reportingOwner>
+    <reportingOwnerId><rptOwnerCik>{owner}</rptOwnerCik><rptOwnerName>{name}</rptOwnerName></reportingOwnerId>
+    <reportingOwnerRelationship>
+      <isDirector>{b(director)}</isDirector><isOfficer>{b(officer)}</isOfficer>
+      <isTenPercentOwner>{b(ten)}</isTenPercentOwner><isOther>0</isOther>
+      <officerTitle>{title}</officerTitle>
+    </reportingOwnerRelationship>
+  </reportingOwner>
+</ownershipDocument>"""
+
+
+FORM4S = {
+    "0001": form4_xml("0001", "CHIEF CAROL A", "PRESIDENT &amp; CEO", director=True),
+    "0002": form4_xml("0002", "CHIEF CAROL A", "President and CEO", director=True),  # older dup
+    "0003": form4_xml("0003", "MONEY MIKE", "EVP, CFO"),
+    "0004": form4_xml("0004", "EXAMPLE ADA", officer=False, director=True),
+    "0005": form4_xml("0005", "BIG FUND LP", officer=False, ten=True),
+    "0006": form4_xml("0006", "OTHER PERSON", "CEO", issuer="0000123456"),  # we're the owner
+    "0007": form4_xml("0007", "GONE GARY", "COO"),                          # outside window
+    "0008": "<!DOCTYPE x [<!ENTITY a 'b'>]><ownershipDocument/>",          # hostile
+}
+
+TENK_HTML = """<html><body><p>Item 1. Business</p>
+<p>Our 2,000 employees bonus plan...</p>
+<h2>Human Capital</h2><p>As of December&nbsp;31, 2025, we employed approximately
+<b>9,600</b> full-time employees worldwide, of whom about 1,200 work in R&amp;D.</p>
+</body></html>"""
+
+
+def submissions(with_10k=True):
+    rows = [  # (accession, form, filed, report, primaryDocument)
+        ("0000999999-26-000101", "4", _ago(5), _ago(7), "xslF345X05/f4-0001.xml"),
+        ("0000999999-26-000102", "4", _ago(40), _ago(42), "xslF345X05/f4-0002.xml"),
+        ("0000999999-26-000103", "4", _ago(60), _ago(62), "xslF345X05/f4-0003.xml"),
+        ("0000999999-26-000104", "4", _ago(90), _ago(92), "xslF345X05/f4-0004.xml"),
+        ("0000999999-26-000105", "4", _ago(100), _ago(102), "xslF345X05/f4-0005.xml"),
+        ("0000999999-26-000106", "4", _ago(110), _ago(112), "xslF345X05/f4-0006.xml"),
+        ("0000999999-26-000108", "4", _ago(120), _ago(122), "xslF345X05/f4-0008.xml"),
+        ("0000999999-26-000020", "10-Q", _ago(80), _ago(95), "exmp-10q.htm"),
+        ("0000999999-25-000107", "4", _ago(700), _ago(702), "xslF345X05/f4-0007.xml"),
+    ]
+    if with_10k:
+        rows.insert(7, ("0000999999-26-000010", "10-K", _ago(200), _ago(260), "exmp-20251231.htm"))
+    cols = list(zip(*rows))
+    return {
+        "cik": "999999", "name": "EXAMPLE CORP", "sic": "3841",
+        "sicDescription": "SURGICAL & MEDICAL INSTRUMENTS & APPARATUS",
+        "tickers": ["EXMP"], "exchanges": ["Nasdaq"],
+        "category": "Large accelerated filer", "fiscalYearEnd": "1231",
+        "stateOfIncorporation": "DE", "stateOfIncorporationDescription": "DE",
+        "addresses": {"business": {"street1": "1 EXAMPLE WAY", "city": "SPRINGFIELD",
+                                   "stateOrCountry": "IL", "zipCode": "62701"}},
+        "filings": {"recent": {"accessionNumber": list(cols[0]), "form": list(cols[1]),
+                               "filingDate": list(cols[2]), "reportDate": list(cols[3]),
+                               "primaryDocument": list(cols[4])}},
+    }
+
+
+def archive_route(url):
+    m = re.search(r"/f4-(\d{4})\.xml$", url)
+    if m:
+        return FakeResp(200, text=FORM4S[m.group(1)])
+    if url.endswith("exmp-20251231.htm"):
+        return FakeResp(200, text=TENK_HTML)
+    return FakeResp(404)
+
+
+# Rendered lead section of a fictional Japanese company's article, shaped
+# like MediaWiki's Infobox company output: <br>-separated roles, a nickname
+# in parentheses, increase/decrease arrows as images, footnote <sup>s,
+# inline <style>, a nested table, and a European thousands separator.
+INFOBOX_HTML = """<div class="mw-parser-output"><style>.x{color:red}</style>
+<table class="infobox ib-company vcard"><tbody>
+<tr><th colspan="2" class="infobox-above fn org">Kaisha Example K.K.</th></tr>
+<tr><th scope="row" class="infobox-label">Type</th><td class="infobox-data"><a href="/wiki/Public_company">Public</a></td></tr>
+<tr><th scope="row" class="infobox-label">Traded as</th><td class="infobox-data"><div class="plainlist"><ul>
+<li><a href="/wiki/TSE">TYO</a>: <a href="https://jpx.test">9999</a></li>
+<li><a href="/wiki/NYSE">NYSE</a>:&#160;<a href="https://nyse.test">KXMP</a> (ADR)</li>
+<li>Nikkei 225 component</li></ul></div></td></tr>
+<tr><th scope="row" class="infobox-label">Industry</th><td class="infobox-data">Medical devices<br>Health care</td></tr>
+<tr><th scope="row" class="infobox-label">Founded</th><td class="infobox-data">7 May 1946<span>; 80 years ago</span> in Tokyo</td></tr>
+<tr><th scope="row" class="infobox-label">Founders</th><td class="infobox-data">Taro Example<br>Hanako Example</td></tr>
+<tr><th scope="row" class="infobox-label">Headquarters</th><td class="infobox-data"><div class="locality">Minato, Tokyo</div>,<div class="country">Japan</div></td></tr>
+<tr><th scope="row" class="infobox-label">Key&#160;people</th><td class="infobox-data">Jiro (JJ) Example<br>(chairman and CEO)<sup class="reference">[1]</sup><br>Eve &lt;script&gt;x&lt;/script&gt; Finance (CFO)</td></tr>
+<tr><th scope="row" class="infobox-label">Revenue</th><td class="infobox-data"><img alt="Increase" src="//up.png"> &#165;12.48 trillion (2025)<sup>[2]</sup> (US$78.8 billion)</td></tr>
+<tr><th scope="row" class="infobox-label">Operating income</th><td class="infobox-data"><img alt="Decrease" src="//d.png"> &#8722;&#165;1.4 trillion (FY2025)</td></tr>
+<tr><th scope="row" class="infobox-label">Net income</th><td class="infobox-data"><img alt="Decrease" src="//d.png"> &#165;970 billion (2025)</td></tr>
+<tr><th scope="row" class="infobox-label">Number of employees</th><td class="infobox-data">94.900 (2026)</td></tr>
+<tr><td colspan="2"><table class="nested"><tr><th class="infobox-label">Revenue</th><td class="infobox-data">$1</td></tr></table></td></tr>
+<tr><th scope="row" class="infobox-label">Website</th><td class="infobox-data">example.jp</td></tr>
+</tbody></table><p>Kaisha Example is a fictional company.</p></div>"""
+
+
+def wp_parse(text, title="Example Corp"):
+    return {"parse": {"title": title, "pageid": 1, "text": text}}
+
+
 class FakeResp:
-    def __init__(self, status, payload=None, headers=None):
+    def __init__(self, status, payload=None, headers=None, text=None):
         self.status_code = status
         self._payload = payload
         self.headers = headers or {}
+        self.content = text.encode("utf-8") if text is not None else None
+        self.encoding = "utf-8"
 
     def json(self):
         if self._payload is None:
@@ -194,14 +312,18 @@ class FakeSession:
     """Routes by URL; SPARQL split by query text. Values: payload or callable."""
 
     def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
-                 rdap=None, zone=None, doh=None):
+                 rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
                        "tickers": tickers or FakeResp(200, {"0": {"cik_str": 999999,
                                                                   "ticker": "EXMP"}}),
                        "bootstrap": bootstrap or FakeResp(200, rdap_bootstrap()),
-                       "rdap": rdap or FakeResp(200, rdap_domain())}
+                       "rdap": rdap or FakeResp(200, rdap_domain()),
+                       "subs": subs or FakeResp(200, submissions()),
+                       "archive": archive or archive_route,
+                       "wikipedia": wikipedia or FakeResp(200, wp_parse("<p>No infobox.</p>"))}
+        self.wp_titles = []
         self.zone = ZONE if zone is None else zone
         self.doh = doh  # override: response/exception/list for every DoH call
         self.calls = []
@@ -209,7 +331,10 @@ class FakeSession:
 
     def get(self, url, params=None, headers=None, timeout=None):
         if "wikidata" in url:
-            key = "facts" if "UNION" in params["query"] else "main"
+            key = "facts" if "?kind" in params["query"] else "main"
+        elif "wikipedia.org" in url:
+            key = "wikipedia"
+            self.wp_titles.append(params["page"])
         elif "company_tickers" in url:
             key = "tickers"
         elif "data.iana.org" in url:
@@ -221,6 +346,15 @@ class FakeSession:
             if callable(r):
                 return r(url)
             return r if not isinstance(r, list) else r.pop(0)
+        elif "/Archives/edgar/" in url:
+            self.calls.append(("archive", url, timeout))
+            r = self.routes["archive"]
+            r = r(url) if callable(r) else r
+            if isinstance(r, Exception):
+                raise r
+            return r
+        elif "data.sec.gov/submissions" in url:
+            key = "subs"
         elif "dns-query" in url:
             self.calls.append(("dns", headers, timeout))
             self.dns_names.append((params["name"], params["type"]))
@@ -242,7 +376,7 @@ class FakeSession:
 
 
 def biz_calls(s):
-    return [k for k, *_ in s.calls if k in ("main", "facts", "tickers", "sec")]
+    return [k for k, *_ in s.calls if k in ("main", "facts", "tickers", "subs", "sec", "wikipedia")]
 
 
 # ----------------------------------------------------------------- tests --
@@ -310,6 +444,91 @@ class WikidataParseTests(unittest.TestCase):
     def test_no_match(self):
         res = wikidata.parse_response("nope.example", {"results": {"bindings": []}})
         self.assertFalse(res["found"])
+
+
+class WikidataMatchTests(unittest.TestCase):
+    def rows(self, *items):
+        return {"results": {"bindings": [
+            {"item": uri(q), "itemLabel": lit(name), "site": lit(site), "sitelinks": lit(str(sl))}
+            for q, name, site, sl in items]}}
+
+    def test_locale_path_parent_beats_stray_exact_match(self):
+        r = wikidata.parse_response("example.com", self.rows(
+            ("Q900003", "Defunct Namesake", "http://www.example.com/", 1),
+            ("Q900001", "Example Group", "https://www.example.com/en/", 114),
+            ("Q900001", "Example Group", "https://www.example.com/ja/", 114),
+            ("Q900004", "Example Exec", "https://www.example.com/leadership/bob.html", 19),
+            ("Q900005", "Example Film", "http://example.com/BFG", 40)))
+        self.assertEqual(r["record"]["name"], "Example Group")
+        self.assertEqual([m["id"] for m in r["other_matches"]], ["Q900003"])
+
+    def test_only_deep_links_is_not_found(self):
+        r = wikidata.parse_response("example.com", self.rows(
+            ("Q900004", "Some Product", "https://example.com/products/x", 3)))
+        self.assertFalse(r["found"])
+        self.assertIsNone(r["record"])
+
+    def test_site_rank(self):
+        for site, want in (("https://example.com", 2), ("https://www.example.com/", 2),
+                           ("https://example.com/en-us/", 1), ("https://example.com/en_US/index.html", 1),
+                           ("https://example.com/global/", 1), ("https://example.com/leo/", 0),
+                           ("https://example.com/en/products/", 0)):
+            self.assertEqual(wikidata.site_rank(site), want, site)
+
+    def test_query_searches_by_host(self):
+        q = wikidata.build_query("example.co.jp")
+        self.assertIn('haswbstatement:P856 example"', q)
+        self.assertIn(r'^https?://(www\\.)?example\\.co\\.jp([/?#:]|$)', q)
+        self.assertIn("<https://www.example.co.jp/>", q)
+        self.assertEqual(wikidata.search_term("shop.my-brand.com"), "my brand")
+
+
+class WikipediaTests(unittest.TestCase):
+    def setUp(self):
+        from recon.collectors import wikipedia
+        self.wp = wikipedia
+        self.box = wikipedia.parse_infobox(INFOBOX_HTML)
+
+    def test_fields(self):
+        b = self.box
+        self.assertEqual(b["type"], "Public")
+        self.assertEqual(b["listings"], [{"exchange": "Tokyo Stock Exchange", "ticker": "9999"},
+                                         {"exchange": "New York Stock Exchange", "ticker": "KXMP (ADR)"}])
+        self.assertEqual(b["industry"], ["Medical devices", "Health care"])
+        self.assertEqual(b["founded"], "7 May 1946")
+        self.assertEqual(b["founders"], ["Taro Example", "Hanako Example"])
+        self.assertEqual(b["headquarters"], "Minato, Tokyo, Japan")
+        self.assertEqual(b["employees"], {"value": 94_900, "as_of": "2026"})
+
+    def test_people(self):
+        self.assertEqual(self.box["key_people"], [
+            {"name": "Jiro (JJ) Example", "role": "Chairman and CEO"},
+            {"name": "Eve <script>x</script> Finance", "role": "CFO"}])
+        row = {"text": "Ann One (chairman)Bob (Bobby) Two (president & CEO)", "items": [], "imgs": []}
+        self.assertEqual([p["name"] for p in self.wp.parse_people(row)], ["Ann One", "Bob (Bobby) Two"])
+
+    def test_money(self):
+        self.assertEqual(self.box["revenue"], {"value": 12.48e12, "currency": "JPY",
+                                               "as_of": "2025", "trend": "increase"})
+        self.assertEqual(self.box["operating_income"]["value"], -1.4e12)
+        self.assertEqual(self.box["net_income"]["trend"], "decrease")
+
+        def money(text):
+            m = self.wp.parse_money({"text": text, "items": [text], "imgs": []})
+            return m and (m["value"], m["currency"], m["as_of"])
+        self.assertEqual(money("US$4.66 billion (2025)"), (4.66e9, "USD", "2025"))
+        self.assertEqual(money("CHF 89.49 billion (2025)"), (89.49e9, "CHF", "2025"))
+        self.assertEqual(money("€36.8 billion (2025)"), (36.8e9, "EUR", "2025"))
+        self.assertEqual(money("₹2,40,893 crore (FY2024)"), (240893e7, "INR", "2024"))
+        self.assertEqual(money("89.5 billion SEK (2023)"), (89.5e9, "SEK", "2023"))
+        self.assertIsNone(money("Undisclosed"))
+
+    def test_no_infobox(self):
+        self.assertIsNone(self.wp.parse_infobox("<p>Just prose.</p><table class='wikitable'></table>"))
+
+    def test_article_title(self):
+        self.assertEqual(self.wp.article_title("https://en.wikipedia.org/wiki/Nestl%C3%A9"), "Nestlé")
+        self.assertIsNone(self.wp.article_title("https://evil.test/wiki/X"))
 
 
 class EdgarParseTests(unittest.TestCase):
@@ -472,17 +691,148 @@ class AsnTests(unittest.TestCase):
         self.assertEqual([n for n, _ in s.dns_names].count("AS13335.asn.cymru.com"), 1)
 
 
+class EdgarProfileTests(unittest.TestCase):
+    def test_parse_submissions(self):
+        prof = edgar_profile.parse_submissions(submissions(), CIK)
+        self.assertEqual(prof["sic"], {"code": "3841",
+                                       "description": "Surgical & Medical Instruments & Apparatus"})
+        self.assertEqual(prof["headquarters"], "Springfield, IL")
+        self.assertEqual(prof["listings"], [{"ticker": "EXMP", "exchange": "Nasdaq"}])
+        self.assertEqual(prof["fiscal_year_end"], "Dec 31")
+        self.assertEqual(prof["category"], "Large accelerated filer")
+
+    def test_foreign_address(self):
+        d = submissions()
+        d["addresses"]["business"] = {"city": "LONDON", "stateOrCountry": "X0",
+                                      "stateOrCountryDescription": "United Kingdom"}
+        self.assertEqual(edgar_profile.parse_submissions(d, CIK)["headquarters"],
+                         "London, United Kingdom")
+        d["addresses"]["business"] = {"city": "WALLDORF", "stateOrCountry": "2M",
+                                      "stateOrCountryDescription": "Germany"}
+        self.assertEqual(edgar_profile.parse_submissions(d, CIK)["headquarters"],
+                         "Walldorf, Germany")
+
+    def test_insiders(self):
+        s = FakeSession()
+        filings = edgar_profile.recent_filings(submissions())
+        people, notes = edgar_profile.insiders(CIK, filings, s, "ua")
+        names = [(p["name"], p["role"]) for p in people]
+        self.assertEqual(names, [("Carol A Chief", "President & CEO, Director"),  # newest filing
+                                 ("Mike Money", "EVP, CFO"),
+                                 ("Ada Example", "Director")])
+        self.assertEqual(notes, [])
+        urls = [u for k, u, _ in s.calls if k == "archive"]
+        self.assertIn("https://www.sec.gov/Archives/edgar/data/999999/000099999926000101/f4-0001.xml",
+                      urls)
+        self.assertFalse(any("f4-0007" in u for u in urls))  # outside 18-month window
+
+    def test_insider_failures_noted(self):
+        s = FakeSession(archive=lambda url: FakeResp(503))
+        with mock.patch("recon.http.time.sleep"):
+            people, notes = edgar_profile.insiders(
+                CIK, edgar_profile.recent_filings(submissions()), s, "ua")
+        self.assertEqual(people, [])
+        self.assertIn("could not be read", notes[0])
+
+    def test_hostile_or_foreign_xml(self):
+        self.assertEqual(edgar_profile.parse_ownership_xml(FORM4S["0008"], CIK), [])
+        self.assertEqual(edgar_profile.parse_ownership_xml("<not xml", CIK), [])
+        self.assertEqual(edgar_profile.parse_ownership_xml(FORM4S["0006"], CIK), [])
+        self.assertEqual(edgar_profile.parse_ownership_xml(FORM4S["0005"], CIK), [])
+
+    def test_sec_name(self):
+        n = edgar_profile.sec_name
+        self.assertEqual(n("CHIEF CAROL A"), "Carol A Chief")
+        self.assertEqual(n("MCDONALD JAMES JR"), "James McDonald Jr")
+        self.assertEqual(n("SMITH-JONES ANNE"), "Anne Smith-Jones")
+        self.assertEqual(n("Already Mixed"), "Mixed Already")
+
+    def test_archive_url_rejects_traversal(self):
+        f = {"accessionNumber": "0000999999-26-000101", "primaryDocument": "../../etc/passwd"}
+        self.assertIsNone(edgar_profile.archive_url(CIK, f))
+
+    def test_headcount_text_variants(self):
+        h = lambda t: edgar_profile.headcount_from_text(t)
+        self.assertEqual(h("Human Capital. We had approximately 12,345 full-time employees.")[0], 12345)
+        self.assertEqual(h("Human Capital Resources As of year end, our 850 employees...")[0], 850)
+        self.assertEqual(h("At year end we employed over 3,100 people globally.")[0], 3100)
+        self.assertIsNone(h("Revenue grew 12% in 2025."))
+        n, ev = h(edgar_profile.html_to_text(TENK_HTML))
+        self.assertEqual(n, 9600)                      # Human Capital wins over earlier "2,000"
+        self.assertIn("approximately 9,600 full-time employees", ev)
+
+    def test_headcount_xbrl_preferred(self):
+        cf = companyfacts()
+        cf["facts"]["dei"] = {"EntityNumberOfEmployees": {"units": {"pure": [
+            {"end": "2024-12-31", "val": 9000, "filed": "2025-02-01"},
+            {"end": "2025-12-31", "val": 9700, "filed": "2026-02-01"}]}}}
+        s = FakeSession(sec=FakeResp(200, cf))
+        res = edgar.collect(CIK, contact="x", session=s)
+        self.assertEqual(res["headcount"]["value"], 9700)
+        self.assertFalse(any("exmp-20251231" in u for k, u, _ in s.calls if k == "archive"))
+
+    def test_no_xbrl_is_not_a_warning(self):
+        s = FakeSession(sec=FakeResp(404))
+        res = edgar.collect(CIK, contact="x", session=s)
+        self.assertIsNone(res["financials"])
+        self.assertEqual(res["notes"], [])
+        self.assertEqual(res["profile"]["sic"]["code"], "3841")
+
+    def test_sic_regulations(self):
+        regs = lambda code: [r["name"] for r in regulations.assess(
+            [], public=False, exchanges=[], sec_filer=False,
+            sic={"code": code, "description": "x"})]
+        self.assertEqual(regs("3841"), ["FDA 21 CFR"])
+        self.assertEqual(regs("8062"), ["HIPAA"])
+        self.assertEqual(regs("6022"), ["GLBA"])
+        self.assertEqual(regs("7372"), [])
+
+
+class SecPipelineTests(unittest.TestCase):
+    def test_sec_fills_wikidata_gaps(self):
+        """Wikidata item with no industry/HQ/people/size: SEC fills them."""
+        bare = {"results": {"bindings": [{"item": uri("Q900001"), "itemLabel": lit("Example Corp"),
+                                          "type": uri("Q891723"), "typeLabel": lit("public company")}]}}
+        r = build_report("example.com", contact="x", session=FakeSession(main=FakeResp(200, bare)))
+        b = r["business"]
+        self.assertEqual(b["type"]["ownership"], "Public")       # from SEC tickers
+        self.assertEqual(b["sic"]["code"], "3841")
+        self.assertEqual(b["headquarters"], ["Springfield, IL"])
+        self.assertEqual(b["size"]["employees"], 9600)
+        self.assertEqual([p["name"] for p in b["key_people"]],
+                         ["Carol A Chief", "Mike Money", "Ada Example"])
+        self.assertEqual([g["name"] for g in b["regulations"]], ["FDA 21 CFR", "SOX"])
+
+    def test_stale_wikidata_ceo_dropped_founder_kept(self):
+        r = build_report("example.com", contact="x", session=FakeSession())
+        people = {p["name"]: p for p in r["business"]["key_people"]}
+        self.assertNotIn("Carol Chief", people)                  # merged into SEC entry
+        self.assertEqual(people["Carol A Chief"]["url"], "https://www.wikidata.org/wiki/Q6")
+        self.assertEqual(people["Ada Example"]["role"], "Director, Founder")
+        self.assertEqual(people["Bob <b>Bold</b> Example"]["source"], "Wikidata")
+
+    @mock.patch("recon.http.time.sleep")
+    def test_submissions_blocked_falls_back(self, _sleep):
+        err = requests.ConnectionError("blocked")
+        r = build_report("example.com", contact="x", session=FakeSession(subs=[err, err]))
+        self.assertIsNone(r["business"]["sic"])
+        self.assertEqual(r["business"]["size"]["source"], "Wikidata")
+        self.assertEqual(r["financials"]["revenue"]["source"], "Wikidata")
+        self.assertTrue(any("data.sec.gov" in w for w in r["warnings"]))
+
+
 class PipelineTests(unittest.TestCase):
     def test_public_with_sec(self):
         s = FakeSession()
         r = build_report("example.com", contact="x", session=s)
-        self.assertEqual(biz_calls(s), ["main", "facts", "sec"])
+        self.assertEqual(biz_calls(s), ["main", "facts", "subs", "sec"])
         f = r["financials"]
         self.assertTrue(f["public"])
         self.assertEqual(f["revenue"]["source"], "SEC EDGAR")
         self.assertEqual(f["earnings"]["trend"], "increase")
-        self.assertEqual(f["employees"]["value"], 133000)
-        self.assertEqual(r["business"]["size"]["band"], "Enterprise")
+        self.assertEqual(f["employees"]["value"], 9600)            # 10-K beats Wikidata
+        self.assertTrue(f["employees"]["source"].startswith("SEC 10-K"))
+        self.assertEqual(r["business"]["size"]["band"], "Large")
         self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])
         self.assertEqual(r["warnings"], [])
         self.assertEqual([x["name"] for x in r["sources"]],
@@ -491,7 +841,7 @@ class PipelineTests(unittest.TestCase):
     def test_cik_resolved_from_ticker(self):
         s = FakeSession(facts=FakeResp(200, facts_rows(cik=False)))
         r = build_report("example.com", contact="x", session=s)
-        self.assertEqual(biz_calls(s), ["main", "facts", "tickers", "sec"])
+        self.assertEqual(biz_calls(s), ["main", "facts", "tickers", "subs", "sec"])
         self.assertEqual(r["financials"]["revenue"]["source"], "SEC EDGAR")
 
     @mock.patch("recon.http.time.sleep")
@@ -562,6 +912,95 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("No Wikidata record found for nope.example", render_report(r))
 
 
+class WikipediaPipelineTests(unittest.TestCase):
+    def wp_session(self, **kw):
+        return FakeSession(wikipedia=FakeResp(200, wp_parse(INFOBOX_HTML)), **kw)
+
+    def test_light_mode_skips_sec(self):
+        s = self.wp_session()
+        r = build_report("example.com", contact="x", session=s, light=True)
+        self.assertEqual(biz_calls(s), ["main", "facts", "wikipedia"])
+        self.assertEqual(s.wp_titles, ["Example Corp"])
+        self.assertEqual(r["mode"], "light")
+        self.assertEqual(r["warnings"], [])
+        f, b = r["financials"], r["business"]
+        self.assertEqual(f["revenue"]["source"], "Wikipedia")   # 2025 beats Wikidata's 2024
+        self.assertEqual(f["revenue"]["period"], "Fiscal year 2025")
+        self.assertEqual(f["employees"]["value"], 94_900)
+        self.assertEqual(f["earnings"]["kind"], "annual")
+        self.assertEqual(f["earnings"]["trend"], "decrease")
+        self.assertEqual(b["size"]["band"], "Enterprise")
+        self.assertEqual(b["headquarters_source"], "Wikipedia")
+        people = {p["name"]: p for p in b["key_people"]}
+        self.assertEqual(people["Jiro (JJ) Example"]["source"], "Wikipedia")
+        self.assertNotIn("Carol Chief", people)                  # stale Wikidata CEO dropped
+        self.assertIn("Ada Example", people)                     # Wikidata founder kept
+        self.assertEqual(people["Hanako Example"]["role"], "Founder")
+        self.assertIn("Health care", b["industry"])
+        self.assertIn("HIPAA", [g["name"] for g in b["regulations"]])
+        html = render_report(r)
+        for want in ("Annual earnings", "▼ Decrease", "¥12.48T", "Light: Wikipedia",
+                     "Wikipedia infobox", "&lt;script&gt;x"):
+            self.assertIn(want, html, want)
+        self.assertNotIn("<script>x", html)
+
+    def test_non_us_company_uses_wikipedia(self):
+        """No CIK, no US ticker: SEC isn't tried, Wikipedia fills the gaps."""
+        facts = {"results": {"bindings": [
+            {"kind": lit("listing"), "exchange": uri("Q217475"),
+             "exchangeLabel": lit("Tokyo Stock Exchange"), "ticker": lit("9999")}]}}
+        s = self.wp_session(facts=FakeResp(200, facts))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(biz_calls(s), ["main", "facts", "wikipedia"])
+        f = r["financials"]
+        self.assertTrue(f["public"])
+        self.assertEqual(f["revenue"]["currency"], "JPY")
+        self.assertEqual([l["ticker"] for l in f["traded_as"]], ["9999", "KXMP (ADR)"])
+        self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])  # NYSE ADR
+        self.assertIn("Wikipedia infobox", r["business"]["people_note"])
+
+    def test_stale_sec_xbrl_loses_to_newer_wikipedia(self):
+        """Some foreign filers' XBRL stops years back; the newest figure wins."""
+        stale = companyfacts()
+        for concept in stale["facts"]["us-gaap"].values():
+            for e in concept["units"]["USD"]:
+                e["start"], e["end"] = "2016" + e["start"][4:], "2017" + e["end"][4:]
+        s = self.wp_session(sec=FakeResp(200, stale))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(r["financials"]["revenue"]["source"], "Wikipedia")
+
+    def test_products_feed_regulations(self):
+        html = INFOBOX_HTML.replace("Medical devices<br>Health care", "Conglomerate").replace(
+            '<tr><th scope="row" class="infobox-label">Website', '<tr><th scope="row" '
+            'class="infobox-label">Products</th><td class="infobox-data">Medical devices</td></tr>'
+            '<tr><th scope="row" class="infobox-label">Website')
+        s = FakeSession(main=FakeResp(200, example_rows(industries=(("Q1", "conglomerate"),))),
+                        wikipedia=FakeResp(200, wp_parse(html)))
+        r = build_report("example.com", contact="x", session=s, light=True)
+        self.assertIn("FDA 21 CFR", [g["name"] for g in r["business"]["regulations"]])
+        self.assertNotIn("Medical devices", r["business"]["industry"])
+
+    def test_full_sec_data_skips_wikipedia(self):
+        s = self.wp_session()
+        build_report("example.com", contact="x", session=s)
+        self.assertNotIn("wikipedia", biz_calls(s))
+
+    @mock.patch("recon.http.time.sleep")
+    def test_wikipedia_failure_not_fatal(self, _sleep):
+        s = FakeSession(wikipedia=[FakeResp(503), FakeResp(503)])
+        r = build_report("example.com", contact="x", session=s, light=True)
+        self.assertEqual(r["financials"]["revenue"]["source"], "Wikidata")
+        self.assertEqual(len(r["warnings"]), 1)
+        self.assertIn("Wikipedia", r["warnings"][0])
+
+    def test_skip_wikipedia(self):
+        s = self.wp_session()
+        r = build_report("example.com", contact="x", session=s, light=True, skip={"wikipedia"})
+        self.assertEqual(biz_calls(s), ["main", "facts"])
+        self.assertIsNone(r["financials"]["earnings"])
+        self.assertIn("Light mode: SEC quarterly filings not queried", render_report(r))
+
+
 class RenderTests(unittest.TestCase):
     def setUp(self):
         self.r = build_report("example.com", contact="x", session=FakeSession())
@@ -570,9 +1009,10 @@ class RenderTests(unittest.TestCase):
         html = render_report(self.r)
         for s in ("InfoSec centric", "Example Registrar, Inc.", "abuse@registrar.test",
                   "Signed", "-all (hard fail)", "p=quarantine", "Microsoft 365, Proofpoint",
-                  "AS13335", "CDN/cloud", "No ASN mapping", "Atlassian", "letsencrypt.org",
+                  "AS13335", "CDN/cloud", "No ASN mapping", "9,600", "SIC 3841", "Springfield, IL",
+                  "Large accelerated filer", "Mike Money", "SEC Forms 3/4", "Atlassian", "letsencrypt.org",
                   "Business info", "Likely regulations", "Financials", "EXMP",
-                  "$95.6B", "−$1.25B", "▲ Increase", "133,000", "Enterprise",
+                  "$95.6B", "−$1.25B", "▲ Increase",
                   "derived: FY − 9 mo", "SEC EDGAR"):
             self.assertIn(s, html, s)
 
@@ -618,6 +1058,14 @@ class CliTests(unittest.TestCase):
             path = Path(out.strip())
             self.assertEqual(path.name, "example.com.html")
             self.assertIn("Example Corp", path.read_text())
+
+    def test_light_flag(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("recon.pipeline.requests.Session", return_value=FakeSession()) as _, \
+                mock.patch("recon.pipeline.edgar.collect") as sec:
+            code, out, _ = self._run("example.com", "--light", "--contact", "x", "--out-dir", d)
+            self.assertEqual(code, 0)
+            sec.assert_not_called()
 
     def test_all_sources_failed_exit_code(self):
         with mock.patch("recon.pipeline.wikidata.collect", side_effect=CollectorError("boom")):
