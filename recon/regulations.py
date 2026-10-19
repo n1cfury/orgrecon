@@ -30,6 +30,11 @@ RULES: list[dict[str, Any]] = [
     {"name": "NERC CIP", "full": "NERC Critical Infrastructure Protection",
      "keywords": ["electric utility", "electricity", "electric power", "power generation",
                   "utility", "energy industry"]},
+    {"name": "ABA Model Rules 1.1 / 1.6(c)",
+     "full": "Lawyers' duty of technology competence and reasonable safeguards for client "
+             "confidential information (adopted by state bars)",
+     "keywords": ["law firm", "legal service", "legal services", "attorney", "attorneys",
+                  "law practice", "legal practice"]},
     {"name": "CMMC / DFARS", "full": "DoD Cybersecurity Maturity Model Certification",
      "keywords": ["defense", "defence", "arms industry", "aerospace", "defense contractor",
                   "military"]},
@@ -44,6 +49,7 @@ SIC_RULES: dict[str, list[tuple[int, int]]] = {
     "GLBA": [(6000, 6399), (6411, 6411), (6700, 6799)],    # banks, credit, brokers, insurance
     "PCI DSS": [(5200, 5999), (7011, 7011), (4512, 4512), (4724, 4724), (7389, 7389)],
     "NERC CIP": [(4911, 4911), (4931, 4931), (4991, 4991)],
+    "ABA Model Rules 1.1 / 1.6(c)": [(8111, 8111)],                # legal services
     "CMMC / DFARS": [(3720, 3729), (3760, 3769), (3795, 3795), (3812, 3812), (3480, 3489)],
 }
 

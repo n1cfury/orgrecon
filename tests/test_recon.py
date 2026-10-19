@@ -291,6 +291,39 @@ INFOBOX_HTML = """<div class="mw-parser-output"><style>.x{color:red}</style>
 </tbody></table><p>Kaisha Example is a fictional company.</p></div>"""
 
 
+# Homepage of a fictional small law firm, as a WordPress SEO plugin and
+# theme would emit it: a bare Organization node plus a richer
+# LegalService node, Service offerings, a broken JSON-LD block, staff
+# mailto links, and hostile values.
+SITE_HTML = """<!doctype html><html><head>
+<title>Smallfirm | Business &amp; Real Estate Attorneys</title>
+<meta name="description" content="Business attorneys in Springfield.">
+<meta property="og:site_name" content="Smallfirm Law">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+ {"@type":"WebSite","name":"Smallfirm Law"},
+ {"@type":"Organization","@id":"/#organization","name":"Smallfirm, Partner & Co, LLP","logo":"x.png"}]}</script>
+<script type="application/ld+json">{ not json </script>
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[
+ {"@type":["LegalService","LocalBusiness"],"name":"Smallfirm, Partner & Co, LLP",
+  "alternateName":"Smallfirm Law","telephone":"+15555550123",
+  "description":"Business law <b>and</b> real estate law.",
+  "foundingDate":"2001",
+  "address":{"@type":"PostalAddress","streetAddress":"1 Main St #200","addressLocality":"Springfield",
+             "addressRegion":"IL","postalCode":"62701","addressCountry":"US"},
+  "areaServed":{"@type":"AdministrativeArea","name":"Sangamon County, IL"},
+  "sameAs":["https://www.linkedin.com/company/smallfirm","javascript:alert(1)"]},
+ {"@type":"Service","name":"Business Law","provider":{"@id":"#business"}},
+ {"@type":"Service","name":"Title Insurance","provider":{"@id":"#business"}},
+ {"@type":"Person","name":"Pat Partner","jobTitle":"Managing Partner"}]}</script>
+</head><body><nav>Our Team Alice Smallfirm Robert B. Partner Carol Associate Dan Evil-Name</nav>
+<a href="mailto:asmallfirm@example.com">Email</a> <a href="mailto:RPARTNER@example.com?subject=hi">x</a>
+<a href="mailto:info@example.com">info</a> <a href="mailto:someone@gmail.com">no</a>
+<a href="tel:555-555-0123">Call</a> Reach cassociate@example.com or devilname@mail.example.com.
+</body></html>"""
+
+CDX_HIT = [["timestamp", "original"], ["20260801120000", "https://example.com/"]]
+
+
 def wp_parse(text, title="Example Corp"):
     return {"parse": {"title": title, "pageid": 1, "text": text}}
 
@@ -313,7 +346,8 @@ class FakeSession:
     """Routes by URL; SPARQL split by query text. Values: payload or callable."""
 
     def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
-                 rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None):
+                 rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None,
+                 cdx=None, snapshot=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
@@ -324,6 +358,8 @@ class FakeSession:
                        "subs": subs or FakeResp(200, submissions()),
                        "archive": archive or archive_route,
                        "wikipedia": wikipedia or FakeResp(200, wp_parse("<p>No infobox.</p>"))}
+        self.routes["cdx"] = cdx or FakeResp(200, [["timestamp", "original"]])  # no capture
+        self.routes["snapshot"] = snapshot or FakeResp(200, text=SITE_HTML)
         self.wp_titles = []
         self.zone = ZONE if zone is None else zone
         self.doh = doh  # override: response/exception/list for every DoH call
@@ -333,6 +369,16 @@ class FakeSession:
     def get(self, url, params=None, headers=None, timeout=None):
         if "wikidata" in url:
             key = "facts" if "?kind" in params["query"] else "main"
+        elif "web.archive.org/cdx" in url:
+            key = "cdx"
+        elif "web.archive.org/web/" in url:
+            key = "snapshot"
+            self.calls.append((key, url, timeout))
+            r = self.routes[key]
+            r = r.pop(0) if isinstance(r, list) else r
+            if isinstance(r, Exception):
+                raise r
+            return r
         elif "wikipedia.org" in url:
             key = "wikipedia"
             self.wp_titles.append(params["page"])
@@ -530,6 +576,56 @@ class WikipediaTests(unittest.TestCase):
     def test_article_title(self):
         self.assertEqual(self.wp.article_title("https://en.wikipedia.org/wiki/Nestl%C3%A9"), "Nestlé")
         self.assertIsNone(self.wp.article_title("https://evil.test/wiki/X"))
+
+
+class WaybackTests(unittest.TestCase):
+    def setUp(self):
+        from recon.collectors import wayback
+        self.wb = wayback
+        self.site = wayback.parse_page(SITE_HTML, "example.com")
+
+    def test_business_fields(self):
+        s = self.site
+        self.assertEqual(s["name"], "Smallfirm, Partner & Co, LLP")
+        self.assertEqual(s["alternate_name"], "Smallfirm Law")
+        self.assertEqual(s["types"], ["LegalService", "LocalBusiness"])
+        self.assertEqual(s["telephone"], "+15555550123")
+        self.assertEqual(s["address"], "1 Main St #200, Springfield, IL 62701, US")
+        self.assertEqual(s["founded"], "2001")
+        self.assertEqual(s["area_served"], "Sangamon County, IL")
+        self.assertEqual(s["services"], ["Business Law", "Title Insurance"])
+        self.assertEqual(s["people"], [{"name": "Pat Partner", "role": "Managing Partner"}])
+        self.assertEqual(s["same_as"], ["https://www.linkedin.com/company/smallfirm"])
+
+    def test_emails_and_format(self):
+        s = self.site
+        self.assertEqual(s["emails"], ["asmallfirm@example.com", "rpartner@example.com",
+                                       "info@example.com", "cassociate@example.com",
+                                       "devilname@mail.example.com"])
+        self.assertEqual(s["email_pattern"], {"format": "flast", "matched": 4, "total": 4})
+        self.assertEqual(s["email_owners"]["rpartner@example.com"], "Robert B. Partner")
+
+    def test_meta_fallback_without_jsonld(self):
+        s = self.wb.parse_page("<title>Acme Widgets | Home</title>"
+                               "<meta name='description' content='We make widgets.'>", "acme.test")
+        self.assertEqual((s["name"], s["description"], s["jsonld"]),
+                         ("Acme Widgets", "We make widgets.", False))
+
+    def test_latest_capture(self):
+        self.assertEqual(self.wb._latest(CDX_HIT), ("20260801120000", "https://example.com/"))
+        self.assertIsNone(self.wb._latest([["timestamp", "original"]]))
+        self.assertIsNone(self.wb._latest([["h"], ["x", "javascript:1"]]))
+        self.assertEqual(self.wb._phone("tel://877-269-6837"), "877-269-6837")
+        self.assertIsNone(self.wb._phone("javascript:void(0)"))
+
+    def test_collect_uses_raw_capture(self):
+        s = FakeSession(cdx=FakeResp(200, CDX_HIT))
+        out = self.wb.collect("example.com", contact="x", session=s)
+        url = next(u for k, u, _ in s.calls if k == "snapshot")
+        self.assertEqual(url, "https://web.archive.org/web/20260801120000id_/https://example.com/")
+        self.assertEqual(out["snapshot"]["date"], "2026-08-01")
+        self.assertNotIn("example.com", [u.split("/")[2] for k, u, _ in s.calls
+                                         if k == "snapshot" and not u.startswith("https://web.archive.org")])
 
 
 class EdgarParseTests(unittest.TestCase):
@@ -837,7 +933,8 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])
         self.assertEqual(r["warnings"], [])
         self.assertEqual([x["name"] for x in r["sources"]],
-                         ["Wikidata", "SEC EDGAR", "RDAP", "DNS (DoH)", "Team Cymru IP-to-ASN"])
+                         ["Wikidata", "SEC EDGAR", "Wayback Machine", "RDAP", "DNS (DoH)",
+                          "Team Cymru IP-to-ASN"])
 
     def test_cik_resolved_from_ticker(self):
         s = FakeSession(facts=FakeResp(200, facts_rows(cik=False)))
@@ -900,7 +997,7 @@ class PipelineTests(unittest.TestCase):
     @mock.patch("recon.http.time.sleep")
     def test_everything_blocked(self, _sleep):
         err = requests.ConnectionError("blocked")
-        s = FakeSession(main=[err, err], bootstrap=[err, err], doh=err)
+        s = FakeSession(main=[err, err], bootstrap=[err, err], doh=err, cdx=[err, err])
         r = build_report("example.com", contact="x", session=s)
         self.assertTrue(r["all_failed"])
         self.assertEqual(r["infosec"]["asn"]["status"], "unavailable")
@@ -1002,6 +1099,74 @@ class WikipediaPipelineTests(unittest.TestCase):
         self.assertIn("Light mode: SEC quarterly filings not queried", render_report(r))
 
 
+class WebsitePipelineTests(unittest.TestCase):
+    def no_wikidata(self, cdx=None, **kw):
+        return FakeSession(main=FakeResp(200, {"results": {"bindings": []}}),
+                           cdx=cdx or FakeResp(200, CDX_HIT), **kw)
+
+    def test_small_firm_without_wikidata(self):
+        s = self.no_wikidata()
+        r = build_report("example.com", contact="x", session=s)
+        b = r["business"]
+        self.assertEqual(b["origin"], "website")
+        self.assertEqual(b["name"], "Smallfirm, Partner & Co, LLP")
+        self.assertEqual(b["headquarters_source"], "Company website (archived)")
+        self.assertEqual(b["contact"]["phone"], "+15555550123")
+        self.assertEqual(b["industry"], ["Legal Service"])
+        regs = [g["name"] for g in b["regulations"]]
+        self.assertEqual(regs, ["ABA Model Rules 1.1 / 1.6(c)"])     # not GLBA from "Title Insurance"
+        self.assertFalse(r["financials"]["public"])
+        self.assertEqual(r["infosec"]["emails"]["pattern"]["format"], "flast")
+        self.assertEqual(r["warnings"], [])
+        html = render_report(r)
+        for want in ("Smallfirm, Partner &amp; Co, LLP", "Also known as Smallfirm Law",
+                     "No Wikidata record. Built from", "2026-08-01", "+15555550123",
+                     "Title Insurance", "Format: flast", "Robert B. Partner",
+                     "ABA Model Rules", "Private company, limited information",
+                     "linkedin.com"):
+            self.assertIn(want, html, want)
+        self.assertNotIn("javascript:", html)
+        self.assertNotIn("<b>and</b>", html)
+
+    def test_no_capture_keeps_not_found_card(self):
+        s = FakeSession(main=FakeResp(200, {"results": {"bindings": []}}))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertIsNone(r["business"])
+        self.assertEqual(r["infosec"]["emails"]["note"], "No archived copy of the homepage.")
+        self.assertIn("No Wikidata record found", render_report(r))
+
+    def test_wikidata_match_gets_gaps_filled(self):
+        bare = {"results": {"bindings": [{"item": uri("Q900001"), "itemLabel": lit("Example Corp")}]}}
+        s = FakeSession(main=FakeResp(200, bare), cdx=FakeResp(200, CDX_HIT),
+                        facts=FakeResp(200, {"results": {"bindings": []}}))
+        r = build_report("example.com", contact="x", session=s)
+        b = r["business"]
+        self.assertEqual(b["name"], "Example Corp")                  # Wikidata stays primary
+        self.assertEqual(b["headquarters"], ["1 Main St #200, Springfield, IL 62701, US"])
+        self.assertEqual(b["contact"]["phone"], "+15555550123")
+
+    @mock.patch("recon.http.time.sleep")
+    def test_wayback_down_not_fatal(self, _sleep):
+        err = requests.ConnectionError("down")
+        s = self.no_wikidata(cdx=[err, err])
+        r = build_report("example.com", contact="x", session=s)
+        self.assertIsNone(r["business"])
+        self.assertTrue(any("Wayback" in w for w in r["warnings"]))
+        self.assertEqual(r["infosec"]["emails"]["status"], "error")
+
+    def test_stale_snapshot_warns(self):
+        s = self.no_wikidata(cdx=FakeResp(200, [["timestamp", "original"],
+                                                ["20190101000000", "https://example.com/"]]))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertTrue(any("2019-01-01" in w for w in r["warnings"]))
+
+    def test_skip_wayback(self):
+        s = self.no_wikidata()
+        r = build_report("example.com", contact="x", session=s, skip={"wayback"})
+        self.assertNotIn("cdx", [k for k, *_ in s.calls])
+        self.assertEqual(r["infosec"]["emails"]["status"], "skipped")
+
+
 class RenderTests(unittest.TestCase):
     def setUp(self):
         self.r = build_report("example.com", contact="x", session=FakeSession())
@@ -1099,7 +1264,8 @@ class CliTests(unittest.TestCase):
     def test_all_sources_failed_exit_code(self):
         with mock.patch("recon.pipeline.wikidata.collect", side_effect=CollectorError("boom")):
             code, _, err = self._run("example.com", "--contact", "x",
-                                     "--skip", "rdap", "--skip", "dns", "--skip", "asn")
+                                     "--skip", "rdap", "--skip", "dns", "--skip", "asn",
+                                     "--skip", "wayback")
         self.assertEqual(code, 3)
         self.assertIn("boom", err)
 

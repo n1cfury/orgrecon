@@ -10,6 +10,7 @@ is untouched unless the new data needs new fields on the page.
   record also carries "facts" (listings, CIK, employees, revenue, op income).
 - edgar.collect(cik, ticker) -> {"source", "cik", "financials"}
 - wikipedia.collect(article_url) -> {"source", "title", "url", "infobox"}
+- wayback.collect(domain) -> {"source", "snapshot", "site"}
 - rdap.collect(domain) -> {"source", "available", "domain", "whois", "reason"?}
 - dns.collect(domain) -> {"source", "records", "email", "verification_tokens", "ips"}
 - asn.collect(ips, resolver) -> {"source", "asns", "unmapped", "truncated"}

@@ -98,8 +98,10 @@
   <div class="card">
     <header>
       <h1>{{ rec.name }}</h1>
+      {% if rec.get("alternate_name") %}<div class="role">Also known as {{ rec.alternate_name }}</div>{% endif %}
       {% if rec.description %}<p class="desc">{{ rec.description }}</p>{% endif %}
       <div class="domain">{{ r.domain }}</div>
+      {% if rec.get("origin") == "website" %}<p class="note">No Wikidata record. Built from the company's homepage as archived by the Wayback Machine on {{ rec.snapshot.date }}; nothing was fetched from the company's own servers.</p>{% endif %}
     </header>
     <table>
       <tr><th>Type</th><td>
@@ -117,6 +119,17 @@
         {% else %}{{ dash() }}{% endif %}
       </td></tr>
       <tr><th>Founded</th><td>{{ rec.founded or dash() }}</td></tr>
+      {% if rec.get("contact") %}
+      <tr><th>Contact</th><td>
+        {% if rec.contact.phone %}<div>{{ rec.contact.phone }}</div>{% endif %}
+        {% if rec.contact.email %}<div>{{ rec.contact.email }}</div>{% endif %}
+        {% if rec.contact.area_served %}<div class="role">Serves: {{ rec.contact.area_served }}</div>{% endif %}
+        <div class="role">Source: company website (archived)</div>
+      </td></tr>
+      {% endif %}
+      {% if rec.get("services") %}
+      <tr><th>Services</th><td>{% for x in rec.services %}<span class="tag">{{ x }}</span>{% endfor %}</td></tr>
+      {% endif %}
       <tr><th>Headquarters</th><td>
         {% if rec.headquarters %}{{ rec.headquarters | join("; ") }}{% if rec.headquarters_source %} <span class="role">({{ rec.headquarters_source }})</span>{% endif %}{% else %}{{ dash() }}{% endif %}
       </td></tr>
@@ -268,6 +281,21 @@
       <div>{% for t in d.verification_tokens %}<span class="tag">{{ t }}</span>{% endfor %}</div>
       {% endif %}
       {% else %}{{ dash() }} {{ status_note(d, "DNS") }}{% endif %}
+    </div>
+
+    <div class="sub">
+      <h3>Public email addresses</h3>
+      {% set em_ = sec.emails %}
+      {% if em_.status == "ok" %}
+      {% if em_.pattern %}<p><strong>Format: {{ em_.pattern.format }}</strong> <span class="role">· {{ em_.pattern.matched }} of {{ em_.pattern.total }} personal mailboxes match names on the page</span></p>{% endif %}
+      <table class="kv">
+      {% for e in em_.emails %}
+        <tr><th class="mono">{{ e }}</th><td>{{ em_.owners.get(e) or "" }}</td></tr>
+      {% endfor %}
+      </table>
+      <p class="note">From the homepage archived {{ em_.snapshot.date }}.{% if em_.total > em_.emails | length %} Showing {{ em_.emails | length }} of {{ em_.total }}.{% endif %} Published addresses and a predictable format widen the phishing and password-spraying surface.</p>
+      {% elif em_.status == "skipped" %}{{ dash() }} <span class="role">Wayback Machine skipped</span>
+      {% else %}{{ dash() }} <span class="role">{{ em_.note or "Unavailable" }}</span>{% endif %}
     </div>
 
     <div class="sub">

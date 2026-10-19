@@ -19,6 +19,13 @@
 
 ## Backlog
 
+- [ ] Wayback: also read an archived /about, /team, or /contact page when
+  the homepage has no JSON-LD or names (one more request, still passive)
+- [ ] GLEIF LEI lookup by legal name (free, no key). Useful once a legal
+  name is known from JSON-LD, but few small private firms have an LEI
+- [ ] crt.sh subdomain discovery: free but frequently returns 502/timeouts;
+  needs generous retries and must stay optional
+
 - [ ] Paid enrichment APIs (People Data Labs, Crunchbase, etc.) for private
   companies. Revisit once the tool runs in a browser
 - [ ] SEC: list executive officers from the 10-K's "Information about our

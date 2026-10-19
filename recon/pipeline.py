@@ -9,11 +9,13 @@ Report shape (what render.py consumes):
   "domain", "generated_at", "mode": "full"|"light", "sources": [{"name","url","retrieved_at"}], "warnings": [str],
   "found": bool,                          # Wikidata matched the domain
   "wikidata_status": "ok"|"not_found"|"error"|"skipped",
-  "business": {...} | None, "financials": {...} | None, "other_matches": [...],
+  "business": {...} | None,              # business["origin"]: "wikidata" | "website"
+  "financials": {...} | None, "other_matches": [...],
   "infosec": {
     "whois": {"status", "domain", "data", "note"},
     "dns":   {"status", "records", "email", "verification_tokens", "note"},
     "asn":   {"status", "asns", "unmapped", "truncated", "note"},
+    "emails": {"status", "emails", "owners", "pattern", "total", "snapshot", "note"},
   },
   "all_failed": bool,
 }
@@ -28,10 +30,11 @@ from typing import Any
 import requests
 
 from recon import regulations
-from recon.collectors import (CollectorError, asn, dns, edgar, edgar_profile, rdap, wikidata,
-                              wikipedia)
+from recon.collectors import (CollectorError, asn, dns, edgar, edgar_profile, rdap, wayback,
+                              wikidata, wikipedia)
 
-OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "rdap", "dns", "asn")
+OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "wayback", "rdap", "dns", "asn")
+STALE_SNAPSHOT_DAYS = 730
 
 
 def build_report(domain: str, contact: str | None = None, skip: set[str] | None = None,
@@ -70,9 +73,34 @@ def build_report(domain: str, contact: str | None = None, skip: set[str] | None 
             report["wikidata_status"] = "error"
             report["warnings"].append(f"{exc} — business and financial sections unavailable.")
 
+    # --- Company website, from the Wayback Machine (passive) -------------
+    # The only business source for small private companies that Wikidata
+    # doesn't know; for the rest it fills gaps (HQ, phone) and supplies
+    # the public email list for the InfoSec section.
+    web: dict = {}
+    if "wayback" not in skip:
+        attempted += 1
+        try:
+            web = wayback.collect(domain, contact=contact, session=session)
+            report["sources"].append(web["source"])
+        except CollectorError as exc:
+            failed += 1
+            report["warnings"].append(f"{exc} — archived website unavailable.")
+    site, snap = web.get("site"), web.get("snapshot")
+    if site and snap:
+        if report["business"]:
+            _fill_from_site(report["business"], site, snap)
+        elif site.get("name"):
+            report["business"], report["financials"] = _business_from_site(site, snap)
+        if (report["business"] or {}).get("origin") == "website" and \
+                _snapshot_age_days(snap) > STALE_SNAPSHOT_DAYS:
+            report["warnings"].append(f"Wayback Machine: newest homepage capture is from "
+                                      f"{snap['date']}; website details may be out of date.")
+
     # --- InfoSec centric (domain-keyed; runs regardless of Wikidata) ------
     a, f = _infosec(report, domain, contact, skip, session)
     attempted, failed = attempted + a, failed + f
+    report["infosec"]["emails"] = _emails_block(web, "wayback" in skip)
 
     report["all_failed"] = attempted > 0 and failed == attempted
     return report
@@ -183,6 +211,7 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
         + (wp.get("products") or []),
         public=public, exchanges=[l["exchange"] for l in listings],
         sec_filer=bool(prof and prof["listings"]), sic=rec["sic"])
+    rec["origin"] = "wikidata"
     report["business"] = rec
 
     def wd_money(key):
@@ -206,6 +235,106 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
         "earnings": fin.get("earnings") or _annual_earnings(wp.get("net_income")),
     }
     return attempted, failed
+
+
+def _humanize(schema_type: str) -> str:
+    """"LegalService" -> "Legal Service"."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", schema_type)
+
+
+_GENERIC_TYPES = {"Organization", "LocalBusiness", "Corporation", "Thing", "OnlineBusiness"}
+_WEB_SOURCE = "Company website (archived)"
+
+
+def _snapshot_age_days(snap: dict) -> int:
+    try:
+        taken = datetime.strptime(snap["timestamp"][:8], "%Y%m%d").replace(tzinfo=timezone.utc)
+    except (KeyError, ValueError):
+        return 0
+    return (datetime.now(timezone.utc) - taken).days
+
+
+def _site_links(site: dict, snap: dict) -> list[dict]:
+    links = [{"label": f"Archived homepage ({snap['date']})", "url": snap["url"]}]
+    for u in site.get("same_as") or []:
+        host = re.sub(r"^www\.", "", u.split("/")[2]) if u.count("/") >= 2 else u
+        links.append({"label": host, "url": u})
+    return links
+
+
+def _contact(site: dict) -> dict | None:
+    c = {"phone": site.get("telephone"), "email": site.get("email"),
+         "area_served": site.get("area_served")}
+    return c if any(c.values()) else None
+
+
+def _business_from_site(site: dict, snap: dict) -> tuple[dict, dict]:
+    """Business card for a company Wikidata doesn't know, from its own
+    homepage's schema.org markup and meta tags."""
+    types = [_humanize(t) for t in site.get("types") or []]
+    specific = [_humanize(t) for t in site.get("types") or [] if t not in _GENERIC_TYPES]
+    people = [{"name": n, "role": "Founder", "url": None, "source": _WEB_SOURCE}
+              for n in site.get("founders") or []]
+    people += [{"name": p["name"], "role": p["role"] or "Staff", "url": None,
+                "source": _WEB_SOURCE} for p in site.get("people") or []
+               if p["name"] not in {x["name"] for x in people}]
+    emp = site.get("employees")
+    rec = {
+        "id": None, "origin": "website", "snapshot": snap,
+        "name": site["name"],
+        "alternate_name": site.get("alternate_name") if site.get("alternate_name") != site["name"]
+        else None,
+        "description": site.get("description"),
+        "type": {"ownership": "Private/Unknown", "instance_of": types, "exchanges": []},
+        "industry": specific,
+        "founded": site.get("founded"),
+        "headquarters": [site["address"]] if site.get("address") else [],
+        "headquarters_source": _WEB_SOURCE if site.get("address") else None,
+        "key_people": people,
+        "people_note": ("Named in the website's structured data." if people else None),
+        "links": _site_links(site, snap),
+        "sic": None, "sec": None,
+        "size": ({"employees": emp, "as_of": snap["date"], "band": regulations.size_band(emp),
+                  "source": _WEB_SOURCE, "evidence": None, "url": snap["url"]} if emp else None),
+        "contact": _contact(site),
+        "services": site.get("services") or [],
+    }
+    # Types only: marketing copy ("title insurance litigation") misfires.
+    rec["regulations"] = regulations.assess(types, public=False, exchanges=[], sec_filer=False)
+    financials = {"public": False, "traded_as": [], "revenue": None, "operating_income": None,
+                  "employees": None, "earnings": None}
+    return rec, financials
+
+
+def _fill_from_site(rec: dict, site: dict, snap: dict) -> None:
+    """Wikidata found the company: the website only fills gaps."""
+    rec["contact"] = _contact(site)
+    rec["services"] = site.get("services") or []
+    if not rec["headquarters"] and site.get("address"):
+        rec["headquarters"] = [site["address"]]
+        rec["headquarters_source"] = _WEB_SOURCE
+    rec["founded"] = rec["founded"] or site.get("founded")
+    if not rec.get("description"):
+        rec["description"] = site.get("description")
+    rec["links"].append({"label": f"Archived homepage ({snap['date']})", "url": snap["url"]})
+
+
+def _emails_block(web: dict, skipped: bool) -> dict:
+    out = {"status": "skipped" if skipped else "unavailable", "emails": [], "owners": {},
+           "pattern": None, "total": 0, "snapshot": web.get("snapshot"), "note": None}
+    site = web.get("site")
+    if skipped:
+        return out
+    if not web:
+        out.update(status="error", note="Wayback Machine unreachable.")
+    elif not site:
+        out["note"] = "No archived copy of the homepage."
+    elif not site["emails"]:
+        out["note"] = "No addresses on this domain in the archived homepage."
+    else:
+        out.update(status="ok", emails=site["emails"], owners=site["email_owners"],
+                   pattern=site["email_pattern"], total=site["email_total"])
+    return out
 
 
 def _newest(*candidates: dict | None) -> dict | None:

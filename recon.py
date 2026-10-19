@@ -88,7 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"warning: {path.name} is inside a git repo and not gitignored; "
               "don't commit it.", file=sys.stderr)
     if result["wikidata_status"] == "not_found":
-        print(f"No Wikidata record found for {domain}", file=sys.stderr)
+        if (result["business"] or {}).get("origin") == "website":
+            print(f"No Wikidata record for {domain}; business info is from the archived "
+                  f"homepage.", file=sys.stderr)
+        else:
+            print(f"No Wikidata record found for {domain}", file=sys.stderr)
     print(path)
     return 0
 

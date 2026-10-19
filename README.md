@@ -39,7 +39,7 @@ path, port, and leading `www.` are stripped.
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
 | `--out-dir` | `OUTPUT_DIR` in `recon.py` | Where reports are written for this run. Overrides the setting below |
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
-| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `rdap`, `dns`, `asn` |
+| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `wayback`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
 |---|---|
@@ -74,6 +74,7 @@ it by accident.
 | Wikidata SPARQL | `query.wikidata.org` | Identity, business fields, ticker, CIK, employee count, fallback financials |
 | SEC EDGAR | `data.sec.gov`, `www.sec.gov` | US public companies: SIC industry, HQ, listings, filer details, current officers/directors, headcount, revenue, operating income, quarterly net income |
 | Wikipedia | `en.wikipedia.org` | Infobox of the article Wikidata links: key people, industry, products, HQ, listings, revenue, operating income, net income, headcount. Light mode, and the fallback for non-US companies |
+| Wayback Machine | `web.archive.org` | The company's homepage as last archived: schema.org business data (legal name, type, phone, address, services, area served), and public email addresses on the domain. The business source for small private companies Wikidata doesn't know |
 | RDAP | `data.iana.org`, plus the TLD registry's RDAP server | Registrar and WHOIS data |
 | DNS over HTTPS | `$RECON_DOH_URL` (default `cloudflare-dns.com`) | DNS records, email posture |
 | Team Cymru IP-to-ASN | queried as DNS through the same DoH resolver | IP-to-ASN mapping |
@@ -107,6 +108,20 @@ it by accident.
   | Earnings trend | SEC quarterly net income, else Wikipedia annual net income and its year-over-year arrow |
 
   Industry and products from the infobox also feed the regulations table.
+- **Archived homepage (Wayback Machine):** two requests, no key. The CDX
+  index gives the newest capture of the home page that wasn't an error;
+  a captured redirect (e.g. to `/en/`) is followed inside the archive.
+  The page's schema.org JSON-LD, which most CMS SEO plugins emit, holds
+  the legal name, business type, phone, address, services, and area
+  served. Without JSON-LD the `<title>` and meta description are used.
+  - No Wikidata match: the business card is built from this, with
+    ownership "Private/Unknown" and regulations matched on the schema.org
+    business type only (marketing copy is too noisy).
+  - Wikidata match: it only fills gaps (HQ, founding date, contact).
+  - Either way, addresses on the company's domain go to the InfoSec
+    section. Each mailbox is matched to people named on the page to work
+    out the address format (e.g. `flast`, `first.last`). A capture older
+    than two years is flagged when the business card depends on it.
 - **SEC lookup:** the CIK comes from Wikidata P5531. If that's missing, the
   US ticker is resolved through SEC's ticker list. Only US SEC filers have
   EDGAR data. For those companies SEC takes priority over Wikidata, because
@@ -134,7 +149,9 @@ it by accident.
   WHOIS. A few ccTLDs don't publish an RDAP server; for those the report
   shows "No RDAP service published". If you pass a subdomain, the lookup
   walks up the labels until the registry recognizes the name.
-- **OPSEC:** the DoH resolver sees every name the tool looks up, including
+- **OPSEC:** the target's own website is never fetched; the Wayback
+  Machine serves its archived copy, so archive.org (not the target) sees
+  the lookup. The DoH resolver sees every name the tool looks up, including
   the Team Cymru queries, which embed the target's IPs. To keep lookups
   off third-party infrastructure, point `RECON_DOH_URL` at a resolver you
   control. Every source is passive, and nothing touches the target's own
@@ -225,6 +242,13 @@ company.
 - Only the first 6 resolved IPs are mapped to ASNs.
 - Email platform detection only recognizes the providers listed in
   `MAIL_PROVIDERS` in `dns.py`.
+- **Website data is only as current as the last archive capture,** and
+  only the home page is read. Staff lists, founders, and email addresses
+  on other pages (/team, /contact) aren't seen. Small sites may never have
+  been archived; those still get the "No Wikidata record" card.
+- **Email format is a best fit, not a rule.** It's the convention that
+  matches the most mailboxes to names on the page; shared mailboxes
+  (info@, hr@) are left out of the count.
 - No caching.
 
 ## Manual checks
