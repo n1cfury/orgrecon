@@ -1205,9 +1205,15 @@ class CliTests(unittest.TestCase):
             "recon_cli", Path(__file__).resolve().parents[1] / "recon.py")
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
+        self.cli = cli
+        args = list(args)
+        if "--out-dir" not in args:      # never write history/reports into the repo
+            self._tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(self._tmp.cleanup)
+            args += ["--out-dir", self._tmp.name]
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(list(args))
+            code = cli.main(args)
         return code, out.getvalue(), err.getvalue()
 
     def test_bad_input_exit_code(self):
@@ -1260,6 +1266,78 @@ class CliTests(unittest.TestCase):
             code, out, _ = self._run("example.com", "--light", "--contact", "x", "--out-dir", d)
             self.assertEqual(code, 0)
             sec.assert_not_called()
+
+    def test_history_logs_every_run(self):
+        import json
+        from recon import audit
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("recon.pipeline.requests.Session", return_value=FakeSession()):
+            self._run("https://www.example.com/x", "--contact", "x", "--out-dir", d, "--light")
+            report = (Path(d) / "example.com.html").read_text()
+            self._run("not a domain", "--out-dir", d)
+            self._run("other.example", "--contact", "x", "--out-dir", d, "--no-audit")
+            log = Path(d) / audit.LOG_NAME
+            recs = [json.loads(l) for l in log.read_text().splitlines()]
+            self.assertEqual(oct(log.stat().st_mode & 0o777), "0o600")
+            self.assertEqual([(r["domain"], r["status"]) for r in recs],
+                             [("example.com", "ok"), (None, "bad_input")])
+            ok = recs[0]
+            self.assertEqual(ok["queried"], "https://www.example.com/x")
+            self.assertEqual((ok["mode"], ok["report"], ok["company"]),
+                             ("light", "example.com.html", "Example Corp"))
+            self.assertRegex(ok["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            self.assertIn(ok["generated_at"], report)             # same timestamp as the report
+            self.assertIn('href="recon-history.html"', report)
+            page = (Path(d) / audit.PAGE_NAME).read_text()
+            for want in ('<a href="example.com.html">example.com</a>', "input: https://www.example.com/x",
+                         "Bad input", "not a domain", "Example Corp", ok["generated_at"]):
+                self.assertIn(want, page, want)
+            code, out, _ = self._run("--history", "5", "--out-dir", d)
+            self.assertEqual(code, 0)
+            self.assertEqual(len(out.splitlines()), 2)
+            self.assertIn("example.com", out)
+
+    def test_history_page_escapes_log_data(self):
+        from recon import audit
+        from recon.render import render_history
+        recs = [{"generated_at": "2026-01-01T00:00:00Z", "queried": "<script>x</script>",
+                 "domain": None, "status": "bad_input", "report": "../../etc/passwd.html"},
+                {"generated_at": "2026-01-02T00:00:00Z", "domain": "a.test", "status": "ok",
+                 "report": "javascript:alert(1).html", "user": "<b>u</b>", "container": True}]
+        html = render_history(recs, audit.summary(recs))
+        self.assertNotIn("<script>x", html)
+        self.assertNotIn('href="../', html)
+        self.assertNotIn("javascript:", html.split("</style>")[-1])
+        self.assertIn("&lt;b&gt;u&lt;/b&gt;", html)
+        self.assertIn("container", html)
+
+    def test_container_detection(self):
+        from recon import audit
+        real_exists = Path.exists
+        with mock.patch.object(Path, "exists", lambda p: str(p) == "/.dockerenv" or real_exists(p)):
+            self.assertTrue(audit.in_container())
+        with mock.patch.object(Path, "exists", lambda p: False), \
+                mock.patch.object(Path, "read_text", return_value="0::/system.slice/docker-abc.scope"):
+            self.assertTrue(audit.in_container())
+        with mock.patch.object(Path, "exists", lambda p: False), \
+                mock.patch.object(Path, "read_text", side_effect=OSError):
+            self.assertFalse(audit.in_container())
+
+    def test_corrupt_log_lines_skipped(self):
+        from recon import audit
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / audit.LOG_NAME
+            log.write_text('{"generated_at":"2026-01-01T00:00:00Z","domain":"a.test"}\n'
+                           '{half a line\n[1,2]\n')
+            self.assertEqual([r["domain"] for r in audit.read(log)], ["a.test"])
+
+    def test_unwritable_history_does_not_fail_run(self):
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("recon.pipeline.requests.Session", return_value=FakeSession()), \
+                mock.patch("recon.audit.append", side_effect=PermissionError("read-only")):
+            code, _, err = self._run("example.com", "--contact", "x", "--out-dir", d)
+            self.assertEqual(code, 0)
+            self.assertIn("request history not updated", err)
 
     def test_all_sources_failed_exit_code(self):
         with mock.patch("recon.pipeline.wikidata.collect", side_effect=CollectorError("boom")):

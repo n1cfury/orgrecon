@@ -29,6 +29,7 @@ export RECON_CONTACT="<your-email>"     # or pass --contact
 python recon.py <domain>
 # -> <domain>.html, next to recon.py
 python recon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
+python recon.py --history               # last 20 runs from the request history
 ```
 
 The domain can be a bare domain, a `www.` host, or a full URL. The scheme,
@@ -39,6 +40,8 @@ path, port, and leading `www.` are stripped.
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
 | `--out-dir` | `OUTPUT_DIR` in `recon.py` | Where reports are written for this run. Overrides the setting below |
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
+| `--no-audit` | off | Don't record this run in the request history |
+| `--history [N]` | 20 | Print the last N runs from the request history and exit |
 | `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `wayback`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
@@ -66,6 +69,35 @@ committed: `.gitignore` excludes every `.html` file in this folder except
 the template, plus `out/` and `reports/`. If a report lands somewhere in a
 git repo that isn't ignored, the CLI prints a warning so you don't commit
 it by accident.
+
+## Request history (audit)
+
+Every run is recorded, including failed ones (bad input, every source
+down), in two files beside the reports:
+
+- `recon-history.jsonl`: the audit log. Append-only, one JSON object per
+  run: `generated_at` (UTC, the same timestamp as the report footer),
+  `queried` (input as typed), `domain` (normalized), `company`, `mode`,
+  `skipped`, `status` (`ok`, `bad_input`, `all_failed`, `error`),
+  `exit_code`, `report` (filename), `sources`, `warnings` (count),
+  `duration_s`, `user`, `host`, `container`, and `version`.
+- `recon-history.html`: rebuilt from the log after each run. It shows
+  totals, domains queried, and every run newest first, each linked to its
+  report. Every report's footer links to it.
+
+Both files are created owner-only (0600) because they record who queried
+what. Both are gitignored. Appends take a file lock, so concurrent runs
+can't interleave lines. If the log can't be written (e.g. a read-only
+volume), the run still succeeds with a warning.
+
+`container` is true when the tool runs in Docker or Podman (`/.dockerenv`,
+`/run/.containerenv`, or a container cgroup). To keep history across
+container restarts, mount a volume at the report folder; the log lives
+with the reports. In a container, `host` is the container ID unless you
+set `--hostname`.
+
+Turn it off for one run with `--no-audit`, or for good with
+`AUDIT = False` in the settings block at the top of `recon.py`.
 
 ## Data sources
 
@@ -193,9 +225,12 @@ recon/collectors/rdap.py      registrar / WHOIS
 recon/collectors/dns.py       DoH resolver, records, email posture
 recon/collectors/asn.py       IP -> ASN via Team Cymru
 recon/regulations.py          regulation rules + size bands (offline)
+recon/audit.py                request history: audit log records, read, summary
 recon/pipeline.py             runs collectors, merges into the report dict
 recon/render.py               report dict -> HTML
-recon/templates/report.html
+recon/templates/report.html   report page
+recon/templates/history.html  request-history page
+recon/templates/_style.html   CSS shared by both pages
 tests/test_recon.py           offline tests (mocked HTTP)
 ```
 

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<title>Request history — company recon</title>
+{% include "_style.html" %}
+<style>
+  main.wide { max-width: 1080px; }
+  table.hist th, table.hist td { padding: 8px 12px; font-size: 13px; width: auto; }
+  table.hist th { white-space: nowrap; }
+  table.hist td.nowrap { white-space: nowrap; }
+  .scroll { overflow-x: auto; }
+  .stats { display: flex; gap: 28px; flex-wrap: wrap; padding: 16px 24px; }
+  .stats strong { display: block; font-size: 22px; }
+  @media (max-width: 520px) { table.hist th, table.hist td { display: table-cell; width: auto; } }
+</style>
+</head>
+<body>
+<main class="wide">
+  <h2 class="section">Request history</h2>
+  <div class="card">
+    <div class="stats">
+      <div><strong>{{ s.runs }}</strong><span class="role">runs</span></div>
+      <div><strong>{{ s.domains | length }}</strong><span class="role">domains</span></div>
+      <div><strong>{{ s.ok }}</strong><span class="role">reports written</span></div>
+      <div><strong>{{ s.failed }}</strong><span class="role">failed runs</span></div>
+      {% if s.first %}<div><strong class="mono" style="font-size:14px">{{ s.first }}</strong><span class="role">first run</span></div>{% endif %}
+    </div>
+    {% if s.domains %}
+    <div class="sub">
+      <h3>Domains queried</h3>
+      <div>{% for d, n in s.domains %}<span class="tag">{{ d }}{% if n > 1 %} ×{{ n }}{% endif %}</span>{% endfor %}</div>
+    </div>
+    {% endif %}
+  </div>
+
+  <h2 class="section">Runs, newest first</h2>
+  <div class="card scroll">
+  {% if rows %}
+    <table class="hist">
+      <tr><th>Generated (UTC)</th><th>Queried domain</th><th>Company</th><th>Mode</th><th>Result</th><th>Run by</th></tr>
+      {% for e in rows %}
+      {% set link = e.get("report") | local_report(out_dir) %}
+      <tr>
+        <td class="mono nowrap">{{ e.generated_at }}</td>
+        <td class="mono">{% if link %}<a href="{{ link }}">{{ e.get("domain") or e.get("queried") }}</a>{% else %}{{ e.get("domain") or e.get("queried") }}{% endif %}
+          {% if e.get("queried") and e.get("domain") and e.queried != e.domain %}<div class="role">input: {{ e.queried }}</div>{% endif %}</td>
+        <td>{{ e.get("company") or "—" }}</td>
+        <td>{{ e.get("mode") or "full" }}{% if e.get("skipped") %}<div class="role">skip: {{ e.skipped | join(", ") }}</div>{% endif %}</td>
+        <td class="nowrap">
+          {% if e.get("status") == "ok" %}<span class="flag good">Report</span>
+          {% elif e.get("status") == "bad_input" %}<span class="flag warnf">Bad input</span>
+          {% else %}<span class="flag bad">{{ "All sources failed" if e.get("status") == "all_failed" else "Error" }}</span>{% endif %}
+          <div class="role">{% if e.get("warnings") %}{{ e.warnings }} warning{{ "s" if e.warnings != 1 }} · {% endif %}{% if e.get("duration_s") is not none %}{{ e.duration_s }}s{% endif %}</div>
+        </td>
+        <td>{{ e.get("user") or "?" }}@{{ e.get("host") or "?" }}{% if e.get("container") %} <span class="flag warnf">container</span>{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  {% else %}
+    <div class="private">No runs recorded yet.</div>
+  {% endif %}
+  </div>
+  {% if total > shown %}<p class="note">Showing the newest {{ shown }} of {{ total }} runs. The full log is recon-history.jsonl.</p>{% endif %}
+  <footer><dl><dt>Page generated</dt><dd>{{ generated_at }}</dd><dt>Log</dt><dd>recon-history.jsonl (append-only, one JSON object per run)</dd></dl></footer>
+</main>
+</body>
+</html>

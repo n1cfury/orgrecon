@@ -5,6 +5,9 @@
 !recon/templates/*.html
 out/
 reports/
+# Request history (queried domains, users, hosts): local audit data
+recon-history.jsonl
+*.jsonl
 
 # Python
 __pycache__/
