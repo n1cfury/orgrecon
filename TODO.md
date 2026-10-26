@@ -19,6 +19,15 @@
 
 ## Backlog
 
+- [ ] Breach history: more state AG feeds. Washington publishes notices on
+  data.wa.gov (Socrata API, free); Maine's list blocks scripted access
+  (403)
+- [ ] Breach history: HHS OCR breach portal ("under investigation" list
+  for healthcare). It's a session-based JSF app with no plain export, so
+  it needs a form-post client
+- [ ] Breach history: subsidiary and legal-entity names (Wikidata P355 /
+  P1448) to catch notices filed under a different entity
+
 - [ ] Wayback: also read an archived /about, /team, or /contact page when
   the homepage has no JSON-LD or names (one more request, still passive)
 - [ ] GLEIF LEI lookup by legal name (free, no key). Useful once a legal

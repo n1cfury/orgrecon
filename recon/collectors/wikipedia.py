@@ -75,6 +75,7 @@ class _InfoboxParser(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.rows: list[dict] = []
+        self.above = ""          # infobox title row: usually the legal name
         self._depth = 0          # table nesting inside the infobox
         self._done = False
         self._hidden = 0
@@ -100,7 +101,9 @@ class _InfoboxParser(HTMLParser):
             self.rows.append({"label": "", "text": "", "lines": [""], "imgs": []})
             self._cell = None
         elif tag in ("th", "td") and self._depth == 1 and self.rows:
-            if "infobox-label" in classes:
+            if "infobox-above" in classes and not self.above:
+                self._cell = "above"
+            elif "infobox-label" in classes:
                 self._cell = "label"
             elif "infobox-data" in classes:
                 self._cell = "text"
@@ -132,6 +135,9 @@ class _InfoboxParser(HTMLParser):
     def handle_data(self, data):
         if self._done or self._hidden or not self._cell or not self.rows:
             return
+        if self._cell == "above":
+            self.above += data
+            return
         row = self.rows[-1]
         row[self._cell] += data
         if self._cell == "text":
@@ -149,11 +155,14 @@ def _clean(s: str) -> str:
 
 
 def infobox_rows(html: str) -> dict[str, dict]:
-    """label (lowercased) -> {"text", "items", "imgs"}; first row wins."""
+    """label (lowercased) -> {"text", "items", "imgs"}; first row wins.
+    The infobox title is under the key "" (empty label)."""
     p = _InfoboxParser()
     p.feed(html)
     p.close()
     out: dict[str, dict] = {}
+    if _clean(p.above):
+        out[""] = {"text": _clean(p.above), "items": [_clean(p.above)], "imgs": []}
     for r in p.rows:
         label = _clean(r["label"]).lower()
         if not label or label in out:
@@ -174,6 +183,7 @@ def parse_infobox(html: str) -> dict[str, Any] | None:
         return next((rows[l] for l in labels if l in rows), None)
 
     out = {
+        "legal_name": _text(row("")),
         "type": _first_word(row("type")),
         "listings": parse_listings(row("traded as")),
         "industry": _list(row("industry")),
@@ -187,7 +197,7 @@ def parse_infobox(html: str) -> dict[str, Any] | None:
         "net_income": parse_money(row("net income")),
         "employees": parse_count(row("number of employees")),
     }
-    return out if any(v for k, v in out.items() if k != "products") else None
+    return out if any(v for k, v in out.items() if k not in ("products", "legal_name")) else None
 
 
 _REF = re.compile(r"\[[^\]]*\]")

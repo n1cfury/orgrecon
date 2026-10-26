@@ -321,6 +321,7 @@ SITE_HTML = """<!doctype html><html><head>
 <a href="tel:555-555-0123">Call</a> Reach cassociate@example.com or devilname@mail.example.com.
 </body></html>"""
 
+CA_HEADER = '"Organization Name","Date(s) of Breach  (if known)","Reported Date"\n'
 CDX_HIT = [["timestamp", "original"], ["20260801120000", "https://example.com/"]]
 
 
@@ -347,7 +348,7 @@ class FakeSession:
 
     def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
                  rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None,
-                 cdx=None, snapshot=None):
+                 cdx=None, snapshot=None, hibp=None, caag=None, efts=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
@@ -360,6 +361,9 @@ class FakeSession:
                        "wikipedia": wikipedia or FakeResp(200, wp_parse("<p>No infobox.</p>"))}
         self.routes["cdx"] = cdx or FakeResp(200, [["timestamp", "original"]])  # no capture
         self.routes["snapshot"] = snapshot or FakeResp(200, text=SITE_HTML)
+        self.routes["hibp"] = hibp or FakeResp(200, [])
+        self.routes["caag"] = caag or FakeResp(200, text=CA_HEADER)
+        self.routes["efts"] = efts or FakeResp(200, {"hits": {"hits": []}})
         self.wp_titles = []
         self.zone = ZONE if zone is None else zone
         self.doh = doh  # override: response/exception/list for every DoH call
@@ -369,6 +373,13 @@ class FakeSession:
     def get(self, url, params=None, headers=None, timeout=None):
         if "wikidata" in url:
             key = "facts" if "?kind" in params["query"] else "main"
+        elif "haveibeenpwned.com" in url:
+            key = "hibp"
+        elif "oag.ca.gov" in url:
+            key = "caag"
+        elif "efts.sec.gov" in url:
+            key = "efts"
+            self.efts_params = params
         elif "web.archive.org/cdx" in url:
             key = "cdx"
         elif "web.archive.org/web/" in url:
@@ -626,6 +637,93 @@ class WaybackTests(unittest.TestCase):
         self.assertEqual(out["snapshot"]["date"], "2026-08-01")
         self.assertNotIn("example.com", [u.split("/")[2] for k, u, _ in s.calls
                                          if k == "snapshot" and not u.startswith("https://web.archive.org")])
+
+
+TODAY = date(2026, 10, 25)
+CA_CSV = CA_HEADER + "\n".join([
+    '"Example Corp","07/01/2026","08/17/2026"',                       # exact, recent
+    '"Example Corp, Inc. (d/b/a Exmp Labs)","02/21/2019","05/30/2019"',
+    '"Example Corp Health Plan","","04/12/2024"',                     # related, no breach date
+    '"Examples Unlimited LLC","01/01/2025","02/01/2025"',             # different company
+    '"Apple Valley Unified School District","11/04/2019","06/12/2020"',
+    '"bad row"',
+    '"Old Corp","13/45/2010","n/a"',
+])
+HIBP_ROWS = [
+    {"Name": "ExampleCorp", "Title": "Example Corp", "Domain": "example.com",
+     "BreachDate": "2014-03-01", "AddedDate": "2014-05-01T00:00:00Z", "PwnCount": 1200000,
+     "DataClasses": ["Email addresses", "Passwords"], "IsVerified": True},
+    {"Name": "ExampleSpam", "Title": "Spam list", "Domain": "example.com",
+     "BreachDate": "2025-01-01", "AddedDate": "2025-02-01T00:00:00Z", "IsSpamList": True},
+    {"Name": "Other", "Domain": "other.test", "BreachDate": "2025-01-01"},
+]
+
+
+class BreachTests(unittest.TestCase):
+    def setUp(self):
+        from recon.collectors import breach
+        self.b = breach
+
+    def test_norm_name(self):
+        n = self.b.norm_name
+        self.assertEqual(n("Dillon, Miller, Ahuja, & Boss, LLP"), "dillon miller ahuja and boss")
+        self.assertEqual(n("The Example Group, Inc."), "example")
+        self.assertEqual(n(None), "")
+
+    def test_ca_ag_matching(self):
+        ev = self.b.parse_ca_ag(CA_CSV, ["Example Corp"])
+        got = [(e["title"], e["exact"], e["breach_date"], e["disclosed"]) for e in ev]
+        self.assertEqual(got, [
+            ("Example Corp", True, "2026-07-01", "2026-08-17"),
+            ("Example Corp, Inc. (d/b/a Exmp Labs)", True, "2019-02-21", "2019-05-30")])
+        self.assertEqual(self.b.parse_ca_ag(CA_CSV, ["Exmp Labs"])[0]["exact"], True)  # d/b/a alias
+
+    def test_related_entity_needs_multiword_name(self):
+        csv_ = CA_HEADER + '"Acme Widgets Health Plan","","04/12/2024"\n"Acme Hotels","01/01/2024","02/01/2024"'
+        ev = self.b.parse_ca_ag(csv_, ["Acme Widgets, Inc."])
+        self.assertEqual([(e["title"], e["exact"]) for e in ev],
+                         [("Acme Widgets Health Plan (related entity)", False)])
+
+    def test_one_word_names_need_exact_match(self):
+        self.assertEqual(self.b.parse_ca_ag(CA_CSV, ["Apple"]), [])
+
+    def test_hibp_skips_spam_and_other_domains(self):
+        ev = self.b.parse_hibp(HIBP_ROWS, "example.com")
+        self.assertEqual([e["title"] for e in ev], ["Example Corp"])
+        self.assertIn("1,200,000 accounts", ev[0]["detail"])
+
+    def test_sec_items_from_index(self):
+        filings = [{"form": "8-K", "items": "1.05,9.01", "filingDate": "2026-07-31",
+                    "accessionNumber": "0000999999-26-000200"},
+                   {"form": "8-K", "items": "2.02", "filingDate": "2026-08-04",
+                    "accessionNumber": "x"},
+                   {"form": "8-K/A", "items": "1.05", "filingDate": "2026-09-30",
+                    "accessionNumber": "0000999999-26-000300"}]
+        ev = self.b.sec_from_filings(CIK, filings)
+        self.assertEqual([e["disclosed"] for e in ev], ["2026-07-31", "2026-09-30"])
+        self.assertIn("(update)", ev[1]["title"])
+        self.assertEqual(ev[0]["url"], "https://www.sec.gov/Archives/edgar/data/999999/000099999926000200/")
+
+    def test_status_colors(self):
+        a = lambda ev, checked=("x",): self.b.assess(ev, list(checked), today=TODAY)
+        def ev(breach=None, disclosed=None, exact=True):
+            return {"source": "s", "title": f"t{breach}{disclosed}{exact}", "breach_date": breach,
+                    "disclosed": disclosed, "exact": exact}
+        self.assertEqual(a([])["status"], "green")
+        self.assertEqual(a([], checked=())["status"], "unknown")
+        old = a([ev("2013-11-27", "2013-12-20")])
+        self.assertEqual((old["status"], old["label"]),
+                         ("green", "No known breach in the last 10 years (last known: 2013)"))
+        mid = a([ev("2019-02-21", "2019-05-30"), ev("2023-01-01", "2023-03-01")])
+        self.assertEqual((mid["status"], mid["label"]),
+                         ("yellow", "Breached within the last 10 years (2023, 2019)"))
+        red = a([ev("2026-07-01", "2026-08-17"), ev("2019-01-01", "2019-02-01")])
+        self.assertEqual((red["status"], red["label"]),
+                         ("red", "Recent breach (2026): likely under active investigation"))
+        self.assertEqual(a([ev(None, "2026-09-30")])["status"], "red")            # SEC: filing date only
+        self.assertEqual(a([ev("2026-07-01", "2026-08-17", exact=False)])["status"], "yellow")
+        self.assertEqual(a([ev("2016-11-01", "2016-12-01")])["status"], "yellow")  # inside 10 years
+        self.assertEqual(a([ev("2016-09-01", "2016-11-01")])["status"], "green")   # breach date rules
 
 
 class EdgarParseTests(unittest.TestCase):
@@ -933,7 +1031,8 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])
         self.assertEqual(r["warnings"], [])
         self.assertEqual([x["name"] for x in r["sources"]],
-                         ["Wikidata", "SEC EDGAR", "Wayback Machine", "RDAP", "DNS (DoH)",
+                         ["Wikidata", "SEC EDGAR", "Wayback Machine", "Have I Been Pwned",
+                          "California AG breach list", "RDAP", "DNS (DoH)",
                           "Team Cymru IP-to-ASN"])
 
     def test_cik_resolved_from_ticker(self):
@@ -997,7 +1096,8 @@ class PipelineTests(unittest.TestCase):
     @mock.patch("recon.http.time.sleep")
     def test_everything_blocked(self, _sleep):
         err = requests.ConnectionError("blocked")
-        s = FakeSession(main=[err, err], bootstrap=[err, err], doh=err, cdx=[err, err])
+        s = FakeSession(main=[err, err], bootstrap=[err, err], doh=err, cdx=[err, err],
+                        hibp=[err, err])
         r = build_report("example.com", contact="x", session=s)
         self.assertTrue(r["all_failed"])
         self.assertEqual(r["infosec"]["asn"]["status"], "unavailable")
@@ -1165,6 +1265,66 @@ class WebsitePipelineTests(unittest.TestCase):
         r = build_report("example.com", contact="x", session=s, skip={"wayback"})
         self.assertNotIn("cdx", [k for k, *_ in s.calls])
         self.assertEqual(r["infosec"]["emails"]["status"], "skipped")
+
+
+class BreachPipelineTests(unittest.TestCase):
+    def test_red_from_sec_index_and_ca_ag(self):
+        subs = submissions()
+        rec = subs["filings"]["recent"]
+        n = len(rec["form"])
+        rec["items"] = [""] * n
+        rec["form"][0], rec["items"][0], rec["filingDate"][0] = "8-K", "1.05", date.today().isoformat()
+        s = FakeSession(subs=FakeResp(200, subs), hibp=FakeResp(200, HIBP_ROWS),
+                        caag=FakeResp(200, text=CA_CSV))
+        r = build_report("example.com", contact="x", session=s)
+        b = r["infosec"]["breach"]
+        self.assertEqual(b["checked"], ["Have I Been Pwned", "California AG breach list",
+                                        "SEC 8-K Item 1.05"])
+        self.assertEqual(b["status"], "red")
+        self.assertIn("Example Corp", b["names"])
+        self.assertNotIn("efts", [k for k, *_ in s.calls])   # full mode: no extra SEC request
+        html = render_report(r)
+        for want in ('class="flag bad breach"', "likely under active investigation",
+                     "Item 1.05 material cybersecurity incident", "1,200,000 accounts",
+                     "Checked: Have I Been Pwned"):
+            self.assertIn(want, html, want)
+
+    def test_light_mode_uses_one_sec_search(self):
+        hit = {"hits": {"hits": [{"_source": {"items": ["1.05"], "form": "8-K",
+                                              "file_date": "2024-06-01", "adsh": "0000999999-24-1"}}]}}
+        s = FakeSession(efts=FakeResp(200, hit))
+        r = build_report("example.com", contact="x", session=s, light=True)
+        self.assertEqual(s.efts_params["ciks"], CIK)
+        self.assertNotIn("subs", [k for k, *_ in s.calls])
+        b = r["infosec"]["breach"]
+        self.assertEqual((b["status"], b["events"][0]["source"]), ("yellow", "SEC EDGAR"))
+
+    def test_light_mode_respects_skip_sec(self):
+        s = FakeSession()
+        build_report("example.com", contact="x", session=s, light=True, skip={"sec"})
+        self.assertNotIn("efts", [k for k, *_ in s.calls])
+
+    def test_domain_only_company_still_checked_on_hibp(self):
+        s = FakeSession(main=FakeResp(200, {"results": {"bindings": []}}), hibp=FakeResp(200, HIBP_ROWS))
+        r = build_report("example.com", contact="x", session=s)
+        b = r["infosec"]["breach"]
+        self.assertEqual(b["checked"], ["Have I Been Pwned"])
+        self.assertEqual(b["status"], "green")                    # 2014 is outside 10 years
+        self.assertIn("last known: 2014", render_report(r))
+
+    @mock.patch("recon.http.time.sleep")
+    def test_breach_sources_down(self, _sleep):
+        err = requests.ConnectionError("down")
+        s = FakeSession(hibp=[err, err], caag=[err, err])
+        r = build_report("example.com", contact="x", session=s, skip={"sec"})
+        self.assertEqual(r["infosec"]["breach"]["status"], "unknown")
+        self.assertEqual(sum("breach check incomplete" in w for w in r["warnings"]), 2)
+
+    def test_skip_breach(self):
+        s = FakeSession()
+        r = build_report("example.com", contact="x", session=s, skip={"breach"})
+        self.assertNotIn("hibp", [k for k, *_ in s.calls])
+        self.assertIn("Breach check skipped", render_report(r))
 
 
 class RenderTests(unittest.TestCase):
@@ -1343,7 +1503,7 @@ class CliTests(unittest.TestCase):
         with mock.patch("recon.pipeline.wikidata.collect", side_effect=CollectorError("boom")):
             code, _, err = self._run("example.com", "--contact", "x",
                                      "--skip", "rdap", "--skip", "dns", "--skip", "asn",
-                                     "--skip", "wayback")
+                                     "--skip", "wayback", "--skip", "breach")
         self.assertEqual(code, 3)
         self.assertIn("boom", err)
 

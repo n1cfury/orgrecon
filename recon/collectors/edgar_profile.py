@@ -94,6 +94,10 @@ def recent_filings(data: dict) -> list[dict]:
     arrays = [rec.get(c) or [] for c in cols]
     n = min((len(a) for a in arrays), default=0)
     rows = [dict(zip(cols, (a[i] for a in arrays))) for i in range(n)]
+    items = rec.get("items") or []           # 8-K item numbers, e.g. "1.05,9.01"
+    if len(items) >= n:
+        for i, r in enumerate(rows):
+            r["items"] = items[i] if isinstance(items[i], str) else ""
     return sorted(rows, key=lambda r: r.get("filingDate") or "", reverse=True)
 
 

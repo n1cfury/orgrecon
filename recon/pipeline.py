@@ -16,6 +16,7 @@ Report shape (what render.py consumes):
     "dns":   {"status", "records", "email", "verification_tokens", "note"},
     "asn":   {"status", "asns", "unmapped", "truncated", "note"},
     "emails": {"status", "emails", "owners", "pattern", "total", "snapshot", "note"},
+    "breach": {"status": red|yellow|green|unknown, "label", "events", "checked", ...},
   },
   "all_failed": bool,
 }
@@ -30,10 +31,10 @@ from typing import Any
 import requests
 
 from recon import regulations
-from recon.collectors import (CollectorError, asn, dns, edgar, edgar_profile, rdap, wayback,
-                              wikidata, wikipedia)
+from recon.collectors import (CollectorError, asn, breach, dns, edgar, edgar_profile, rdap,
+                              wayback, wikidata, wikipedia)
 
-OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "wayback", "rdap", "dns", "asn")
+OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "wayback", "breach", "rdap", "dns", "asn")
 STALE_SNAPSHOT_DAYS = 730
 
 
@@ -42,6 +43,7 @@ def build_report(domain: str, contact: str | None = None, skip: set[str] | None 
     """light=True skips SEC EDGAR (~30 requests) and uses the Wikipedia
     infobox (1 request) for people, headcount, and financials instead."""
     skip = set(skip or ())
+    user_skipped_sec = "sec" in skip
     if light:
         skip.add("sec")
     session = session or requests.Session()
@@ -97,10 +99,19 @@ def build_report(domain: str, contact: str | None = None, skip: set[str] | None 
             report["warnings"].append(f"Wayback Machine: newest homepage capture is from "
                                       f"{snap['date']}; website details may be out of date.")
 
+    # --- Breach history (HIBP by domain, CA AG by name, SEC by CIK) ------
+    ctx = report.pop("_breach_ctx", None) or {}
+    if site and site.get("jsonld"):      # a <title> tagline isn't a name to search on
+        ctx.setdefault("names", []).extend([site.get("name"), site.get("alternate_name")])
+    a, f, breach_out = _breach(report, domain, ctx, contact, skip, session,
+                               sec_search=light and not user_skipped_sec)
+    attempted, failed = attempted + a, failed + f
+
     # --- InfoSec centric (domain-keyed; runs regardless of Wikidata) ------
     a, f = _infosec(report, domain, contact, skip, session)
     attempted, failed = attempted + a, failed + f
     report["infosec"]["emails"] = _emails_block(web, "wayback" in skip)
+    report["infosec"]["breach"] = breach_out
 
     report["all_failed"] = attempted > 0 and failed == attempted
     return report
@@ -213,6 +224,12 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
         sec_filer=bool(prof and prof["listings"]), sic=rec["sic"])
     rec["origin"] = "wikidata"
     report["business"] = rec
+    report["_breach_ctx"] = {
+        "cik": sec.get("cik") or facts.get("cik"),
+        "sec_events": sec.get("cyber_events"),          # None = SEC not read
+        "names": [rec["name"], rec.get("alternate_name"), (prof or {}).get("name"),
+                  wp.get("legal_name")],
+    }
 
     def wd_money(key):
         v = facts.get(key)
@@ -244,6 +261,48 @@ def _humanize(schema_type: str) -> str:
 
 _GENERIC_TYPES = {"Organization", "LocalBusiness", "Corporation", "Thing", "OnlineBusiness"}
 _WEB_SOURCE = "Company website (archived)"
+
+
+def _breach(report: dict, domain: str, ctx: dict, contact, skip, session,
+            sec_search: bool) -> tuple[int, int, dict]:
+    """Run the breach sources that apply and combine them (breach.assess)."""
+    if "breach" in skip:
+        return 0, 0, {"status": "skipped", "label": "Breach check skipped", "events": [],
+                      "checked": []}
+    attempted = failed = 0
+    events: list[dict] = []
+    checked: list[str] = []
+    names, seen = [], set()
+    for n in ctx.get("names") or []:
+        k = breach.norm_name(n)
+        if k and k not in seen:          # "Dexcom, Inc." and "DEXCOM INC" are one name
+            seen.add(k)
+            names.append(n)
+
+    def run(label, url, fn):
+        nonlocal attempted, failed
+        attempted += 1
+        try:
+            events.extend(fn())
+            checked.append(label)
+            report["sources"].append(breach.source(label, url))
+        except CollectorError as exc:
+            failed += 1
+            report["warnings"].append(f"{exc} — breach check incomplete.")
+
+    run("Have I Been Pwned", breach.HIBP_URL, lambda: breach.hibp(domain, contact, session))
+    if names:
+        run("California AG breach list", breach.CA_AG_PAGE,
+            lambda: breach.ca_ag(names, contact, session))
+    cik = ctx.get("cik")
+    if ctx.get("sec_events") is not None:
+        events.extend(ctx["sec_events"])                # read with the filing index
+        checked.append("SEC 8-K Item 1.05")
+    elif cik and sec_search:
+        run("SEC 8-K Item 1.05", breach.EFTS_URL, lambda: breach.sec_search(cik, contact, session))
+    out = breach.assess(events, checked)
+    out["names"] = names
+    return attempted, failed, out
 
 
 def _snapshot_age_days(snap: dict) -> int:

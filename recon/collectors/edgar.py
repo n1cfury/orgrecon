@@ -16,6 +16,7 @@ from typing import Any
 import requests
 
 from recon.collectors import CollectorError
+from recon.collectors import breach
 from recon.collectors import edgar_profile as profile
 from recon.http import get_json, user_agent, warn_no_contact
 
@@ -58,7 +59,8 @@ def collect(cik: str | None, ticker: str | None = None, contact: str | None = No
     session = session or requests.Session()
     ua = user_agent(contact)
     out: dict[str, Any] = {"source": _source(), "cik": None, "profile": None, "officers": [],
-                           "headcount": None, "financials": None, "notes": []}
+                           "headcount": None, "financials": None, "notes": [],
+                           "cyber_events": None}
     if not cik and ticker:
         cik = resolve_cik(ticker, session, ua)
     if not cik:
@@ -68,6 +70,7 @@ def collect(cik: str | None, ticker: str | None = None, contact: str | None = No
     subs = get_json(session, profile.SUBMISSIONS_URL.format(cik=cik), ua=ua, source=SOURCE_NAME)
     out["profile"] = profile.parse_submissions(subs, cik)
     filings = profile.recent_filings(subs)
+    out["cyber_events"] = breach.sec_from_filings(cik, filings)   # 8-K Item 1.05, no extra request
 
     facts = None
     try:

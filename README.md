@@ -11,6 +11,13 @@ sections:
   Private companies get "Private company, limited information is
   available."
 - **InfoSec centric**:
+  - Breach history, color coded:
+
+    | Badge | Meaning |
+    |---|---|
+    | Green | No known breach in the last 10 years. Shows the year of an older breach, if there is one |
+    | Yellow | Breached within the last 10 years, with the year(s) |
+    | Red | Breach disclosed in the last 12 months, so likely still under investigation |
   - Registrar and WHOIS: registrar, registrant (usually redacted),
     created/expires/updated dates, status codes, DNSSEC, abuse contact.
     A domain expiring within 60 days is flagged.
@@ -42,7 +49,7 @@ path, port, and leading `www.` are stripped.
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
 | `--no-audit` | off | Don't record this run in the request history |
 | `--history [N]` | 20 | Print the last N runs from the request history and exit |
-| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `wayback`, `rdap`, `dns`, `asn` |
+| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `wayback`, `breach`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
 |---|---|
@@ -107,6 +114,9 @@ Turn it off for one run with `--no-audit`, or for good with
 | SEC EDGAR | `data.sec.gov`, `www.sec.gov` | US public companies: SIC industry, HQ, listings, filer details, current officers/directors, headcount, revenue, operating income, quarterly net income |
 | Wikipedia | `en.wikipedia.org` | Infobox of the article Wikidata links: key people, industry, products, HQ, listings, revenue, operating income, net income, headcount. Light mode, and the fallback for non-US companies |
 | Wayback Machine | `web.archive.org` | The company's homepage as last archived: schema.org business data (legal name, type, phone, address, services, area served), and public email addresses on the domain. The business source for small private companies Wikidata doesn't know |
+| Have I Been Pwned | `haveibeenpwned.com` | Breaches of accounts from this domain (free breach list, no key) |
+| California AG | `oag.ca.gov` | Every data-breach notice filed with California since 2012 (one CSV request). Covers private companies of any size |
+| SEC 8-K Item 1.05 | `data.sec.gov` (full mode, no extra request), `efts.sec.gov` (light mode, one request) | Material cybersecurity incidents disclosed by public companies (required since Dec 2023) |
 | RDAP | `data.iana.org`, plus the TLD registry's RDAP server | Registrar and WHOIS data |
 | DNS over HTTPS | `$RECON_DOH_URL` (default `cloudflare-dns.com`) | DNS records, email posture |
 | Team Cymru IP-to-ASN | queried as DNS through the same DoH resolver | IP-to-ASN mapping |
@@ -188,6 +198,34 @@ Turn it off for one run with `--no-audit`, or for good with
   off third-party infrastructure, point `RECON_DOH_URL` at a resolver you
   control. Every source is passive, and nothing touches the target's own
   hosts.
+
+## Breach history
+
+Up to three sources, combined by `recon/collectors/breach.py`:
+
+| Source | Matched on | Notes |
+|---|---|---|
+| Have I Been Pwned | Domain | Credential dumps only. Spam lists and fabricated breaches are dropped |
+| California AG notices | Company names | Searches the Wikidata name, SEC registrant name, the Wikipedia infobox's legal name, and the website's schema.org legal and alternate names. Aliases in the notice ("d/b/a", "/") count |
+| SEC 8-K Item 1.05 | CIK | Full mode reads the filing index EDGAR already fetched. Light mode makes one full-text search request, unless `--skip sec` |
+
+Rules (dates are the breach date, or the disclosure date if the breach date isn't given):
+
+- **Red:** a breach disclosed in the last 12 months (`RECENT_DAYS`).
+  There's no free feed of "open investigations", so a recent
+  disclosure stands in for one; an 8-K/A update to an Item 1.05 filing
+  means the assessment is ongoing. Only exact matches (domain, CIK,
+  the same legal name) can set red.
+- **Yellow:** any breach within the last 10 years (`WINDOW_YEARS`).
+- **Green:** none within 10 years. The year of an older breach is shown.
+- **Gray:** no breach source could be checked.
+
+Name matching is exact after normalizing case, punctuation, and
+suffixes (Inc, LLC, LLP, Corp, Group…). A notice whose name starts with a
+multi-word company name ("Kaiser Permanente Health Plan") is shown as a
+related entity: it counts toward yellow but never red. One-word names
+("Apple", "Target") only match exactly, because prefix matching would
+pull in Apple Valley Unified School District and Target Marketing.
 
 ## Company size bands
 
@@ -284,6 +322,15 @@ company.
 - **Email format is a best fit, not a rule.** It's the convention that
   matches the most mailboxes to names on the page; shared mailboxes
   (info@, hr@) are left out of the count.
+- **Breach history only sees public disclosures.** Most breaches are
+  never disclosed, HIBP only lists credential dumps, and the AG list only
+  has breaches that affected California residents. Green means "none
+  found", not "never breached".
+- **Brand vs. legal name.** AG notices use the legal entity. A brand
+  whose notices are filed under other legal entities is missed. For
+  example, Kaiser Permanente's 2024 notices are under "Kaiser Foundation
+  Health Plan" and "Kaiser Foundation Hospitals". Check the names listed
+  under the badge.
 - No caching.
 
 ## Manual checks

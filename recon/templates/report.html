@@ -158,7 +158,27 @@
 {% macro status_note(block, what) %}{% if block.status == "skipped" %}<span class="role">{{ what }} skipped</span>{% elif block.status == "error" %}<span class="role">{{ what }} unavailable: {{ block.note }}</span>{% else %}<span class="role">{{ block.note or (what ~ " unavailable") }}</span>{% endif %}{% endmacro %}
   <h2 class="section">InfoSec centric</h2>
   <div class="card">
+    {% set br = sec.breach %}
     <div class="sub first">
+      <h3>Breach history</h3>
+      {% set cls = {"green": "good", "yellow": "warnf", "red": "bad"}.get(br.status) %}
+      {% if cls %}<span class="flag {{ cls }} breach">{{ {"green": "●", "yellow": "▲", "red": "■"}[br.status] }} {{ br.label }}</span>
+      {% else %}<span class="tag">{{ br.label }}</span>{% endif %}
+      {% if br.events %}
+      <table class="kv breaches">
+      {% for e in br.events %}
+        <tr><th class="mono">{{ (e.breach_date or e.disclosed or "?")[:4] }}</th><td>
+          {{ link(e.title, e.url) }}{% if not e.exact %} <span class="tag">name match</span>{% endif %}
+          <div class="role">{% if e.breach_date %}Breach {{ e.breach_date }}{% endif %}{% if e.breach_date and e.disclosed %} · {% endif %}{% if e.disclosed %}disclosed {{ e.disclosed }}{% endif %} · {{ e.source }}</div>
+          {% if e.detail %}<div class="small">{{ e.detail }}</div>{% endif %}
+        </td></tr>
+      {% endfor %}
+      </table>
+      {% endif %}
+      {% if br.get("checked") %}<p class="note">Checked: {{ br.checked | join(", ") }}{% if br.get("names") %} (names: {{ br.names | join("; ") }}){% endif %}. Green = none found in the last {{ br.window_years }} years, yellow = one within {{ br.window_years }} years, red = one disclosed in the last {{ (br.recent_days / 30) | round | int }} months (likely still under investigation; exact matches only). Most breaches are never made public, so green isn't proof.</p>{% endif %}
+    </div>
+
+    <div class="sub">
       <h3>Registrar &amp; WHOIS{% if sec.whois.domain != r.domain %} <span class="role">({{ sec.whois.domain }})</span>{% endif %}</h3>
       {% set w = sec.whois.data %}
       {% if sec.whois.status == "ok" %}
