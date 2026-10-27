@@ -1439,6 +1439,8 @@ class CliTests(unittest.TestCase):
             log = Path(d) / audit.LOG_NAME
             recs = [json.loads(l) for l in log.read_text().splitlines()]
             self.assertEqual(oct(log.stat().st_mode & 0o777), "0o600")
+            for page in ("example.com.html", audit.PAGE_NAME):
+                self.assertEqual(oct((Path(d) / page).stat().st_mode & 0o777), "0o600")
             self.assertEqual([(r["domain"], r["status"]) for r in recs],
                              [("example.com", "ok"), (None, "bad_input")])
             ok = recs[0]

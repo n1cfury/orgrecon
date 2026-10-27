@@ -77,6 +77,9 @@ the template, plus `out/` and `reports/`. If a report lands somewhere in a
 git repo that isn't ignored, the CLI prints a warning so you don't commit
 it by accident.
 
+Reports are written owner-only (0600): they can list staff names and
+email addresses.
+
 ## Request history (audit)
 
 Every run is recorded, including failed ones (bad input, every source

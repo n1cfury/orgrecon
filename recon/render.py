@@ -109,4 +109,8 @@ def write_report(result: dict[str, Any], out_dir: str | Path = "out") -> Path:
     # domain is already validated by normalize, so it's safe as a filename
     path = out / f"{result['domain']}.html"
     path.write_text(render_report(result), encoding="utf-8")
+    try:
+        path.chmod(0o600)      # staff names and email addresses: owner-only, like the log
+    except OSError:
+        pass
     return path
