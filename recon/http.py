@@ -21,9 +21,9 @@ _last_request: dict[str, float] = {}
 
 def user_agent(contact: str | None) -> str:
     if contact:
-        return (f"company-recon/{__version__} (OSINT company lookup; contact: {contact}) "
+        return (f"orgrecon/{__version__} (OSINT company lookup; contact: {contact}) "
                 f"python-requests/{requests.__version__}")
-    return (f"company-recon/{__version__} (OSINT company lookup; no contact configured) "
+    return (f"orgrecon/{__version__} (OSINT company lookup; no contact configured) "
             f"python-requests/{requests.__version__}")
 
 

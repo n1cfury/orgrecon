@@ -1435,7 +1435,7 @@ class CliTests(unittest.TestCase):
     def _run(self, *args):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
-            "recon_cli", Path(__file__).resolve().parents[1] / "recon.py")
+            "recon_cli", Path(__file__).resolve().parents[1] / "orgrecon.py")
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
         self.cli = cli
@@ -1467,7 +1467,7 @@ class CliTests(unittest.TestCase):
     def test_default_out_dir_is_program_dir(self):
         import importlib.util
         spec = importlib.util.spec_from_file_location(
-            "recon_cli", Path(__file__).resolve().parents[1] / "recon.py")
+            "recon_cli", Path(__file__).resolve().parents[1] / "orgrecon.py")
         cli = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cli)
         prog = Path(__file__).resolve().parents[1]
@@ -1477,7 +1477,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(cli.default_out_dir("~/r"), Path.home() / "r")
 
     def test_reports_are_gitignored(self):
-        """Reports written next to recon.py must never be picked up by git."""
+        """Reports written next to orgrecon.py must never be picked up by git."""
         prog = Path(__file__).resolve().parents[1]
         try:
             res = subprocess.run(["git", "-C", str(prog), "check-ignore", "--no-index", "-v",

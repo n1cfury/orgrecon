@@ -1,4 +1,4 @@
-# company-recon
+# orgrecon
 
 Give it a company domain. It writes a standalone HTML report with three
 sections:
@@ -33,10 +33,10 @@ See [TODO.md](TODO.md) for what's next, including Shodan.
 ```bash
 pip install -r requirements.txt
 export RECON_CONTACT="<your-email>"     # or pass --contact
-python recon.py <domain>
-# -> <domain>.html, next to recon.py
-python recon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
-python recon.py --history               # last 20 runs from the request history
+python orgrecon.py <domain>
+# -> <domain>.html, next to orgrecon.py
+python orgrecon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
+python orgrecon.py --history               # last 20 runs from the request history
 ```
 
 The domain can be a bare domain, a `www.` host, or a full URL. The scheme,
@@ -45,7 +45,7 @@ path, port, and leading `www.` are stripped.
 | Option | Default | Purpose |
 |---|---|---|
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
-| `--out-dir` | `OUTPUT_DIR` in `recon.py` | Where reports are written for this run. Overrides the setting below |
+| `--out-dir` | `OUTPUT_DIR` in `orgrecon.py` | Where reports are written for this run. Overrides the setting below |
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
 | `--no-audit` | off | Don't record this run in the request history |
 | `--history [N]` | 20 | Print the last N runs from the request history and exit |
@@ -62,13 +62,13 @@ Environment variables: `RECON_CONTACT` (User-Agent contact) and
 
 ## Report location
 
-Reports are written next to `recon.py` by default. To change that, edit
-the settings block at the top of `recon.py`:
+Reports are written next to `orgrecon.py` by default. To change that, edit
+the settings block at the top of `orgrecon.py`:
 
 ```python
-OUTPUT_DIR = ""                   # default: next to recon.py
+OUTPUT_DIR = ""                   # default: next to orgrecon.py
 OUTPUT_DIR = "~/recon-reports"    # absolute, or ~
-OUTPUT_DIR = "reports"            # relative to recon.py's folder
+OUTPUT_DIR = "reports"            # relative to orgrecon.py's folder
 ```
 
 `--out-dir` overrides the setting for one run. Reports are never
@@ -107,7 +107,7 @@ with the reports. In a container, `host` is the container ID unless you
 set `--hostname`.
 
 Turn it off for one run with `--no-audit`, or for good with
-`AUDIT = False` in the settings block at the top of `recon.py`.
+`AUDIT = False` in the settings block at the top of `orgrecon.py`.
 
 ## Data sources
 
@@ -269,7 +269,7 @@ emitted only for `https://` URLs.
 ## Layout
 
 ```
-recon.py                      CLI
+orgrecon.py                      CLI
 recon/normalize.py            domain cleanup/validation
 recon/http.py                 shared GET+retry, User-Agent
 recon/collectors/wikidata.py  identity, business, fallback financials
@@ -358,13 +358,13 @@ company.
 ## Manual checks
 
 ```bash
-python recon.py <large-public-company-domain>   # both sections populated
-python recon.py https://www.<domain>/<path>     # URL normalizes
-python recon.py <private-company-domain>        # private-company message
-python recon.py <nonexistent-domain>            # "no record found" report
-python recon.py "not a domain"; echo $?         # error, exit 2
-python recon.py <domain> --skip sec --skip wikipedia  # Wikidata-only financials
-python recon.py <domain> --light                # Wikipedia instead of SEC
-python recon.py sony.com                        # non-US: locale-path match, Wikipedia fallback
-python recon.py <domain> --skip wikidata        # InfoSec section only
+python orgrecon.py <large-public-company-domain>   # both sections populated
+python orgrecon.py https://www.<domain>/<path>     # URL normalizes
+python orgrecon.py <private-company-domain>        # private-company message
+python orgrecon.py <nonexistent-domain>            # "no record found" report
+python orgrecon.py "not a domain"; echo $?         # error, exit 2
+python orgrecon.py <domain> --skip sec --skip wikipedia  # Wikidata-only financials
+python orgrecon.py <domain> --light                # Wikipedia instead of SEC
+python orgrecon.py sony.com                        # non-US: locale-path match, Wikipedia fallback
+python orgrecon.py <domain> --skip wikidata        # InfoSec section only
 ```

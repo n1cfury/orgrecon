@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""company-recon: domain -> business, financial and infosec recon -> standalone HTML report.
+"""orgrecon: domain -> business, financial and infosec recon -> standalone HTML report.
 
-Usage: python recon.py <domain> [--light] [--contact <email>] [--out-dir <dir>] [--skip <source> ...]
-       python recon.py --history [N]
+Usage: python orgrecon.py <domain> [--light] [--contact <email>] [--out-dir <dir>] [--skip <source> ...]
+       python orgrecon.py --history [N]
 """
 from __future__ import annotations
 
@@ -59,14 +59,14 @@ EXIT_SOURCE_ERROR = 3
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="recon.py",
+    ap = argparse.ArgumentParser(prog="orgrecon.py",
                                  description="Company recon by domain: business, financial and infosec info as an HTML report.")
     ap.add_argument("domain", nargs="?",
                     help='e.g. example.com, www.example.com, or "https://www.example.com/path"')
     ap.add_argument("--contact", default=os.environ.get("RECON_CONTACT"),
                     help="contact info for the User-Agent (default: $RECON_CONTACT)")
     ap.add_argument("--out-dir", default=None,
-                    help="output directory (default: OUTPUT_DIR in recon.py, else next to recon.py)")
+                    help="output directory (default: OUTPUT_DIR in orgrecon.py, else next to orgrecon.py)")
     ap.add_argument("--skip", action="append", default=[], choices=OPTIONAL_SOURCES,
                     help="skip a source (repeatable), e.g. --skip sec --skip asn")
     ap.add_argument("--light", action="store_true",

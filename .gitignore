@@ -1,5 +1,5 @@
 # Generated reports: runtime output, never committed. Reports are written
-# next to recon.py by default (OUTPUT_DIR in recon.py changes that), so
+# next to orgrecon.py by default (OUTPUT_DIR in orgrecon.py changes that), so
 # ignore every .html file here except the report template.
 *.html
 !recon/templates/*.html
@@ -17,3 +17,6 @@ venv/
 
 # Local env / secrets (API keys later: Shodan etc.)
 .env
+
+# macOS Finder metadata
+.DS_Store
