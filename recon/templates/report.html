@@ -82,6 +82,25 @@
       {% else %}{{ dash() }} <span class="role">No industry match</span>{% endif %}
       <p class="note">Indicative only, inferred from industry and listing data. Not a legal determination.</p>
     </div>
+    {% set comp = rec.get("competitors") %}
+    {% if comp %}
+    <div class="sub">
+      <h3>Potential competitors</h3>
+      {% if comp.companies %}
+      <table class="kv">
+      {% for c in comp.companies %}
+        <tr><th>{{ link(c.name, c.website or c.url) }}</th><td>
+          {% if c.description %}{{ c.description }}{% endif %}
+          <div class="role">{% for x in [c.countries | join(", ") if c.countries else none, ("Shared industry: " ~ c.shared_industries | join(", ")) if c.shared_industries else none] if x %}{{ x }}{% if not loop.last %} · {% endif %}{% endfor %}</div>
+        </td></tr>
+      {% endfor %}
+      </table>
+      <p class="note">Companies Wikidata lists in the same industries ({{ comp.basis | join(", ") }}), ranked by industries shared and how widely each is covered. An industry match, not a market analysis.</p>
+      {% elif comp.status == "skipped" %}{{ dash() }} <span class="role">Skipped (--skip competitors)</span>
+      {% elif comp.status == "ok" %}{{ dash() }} <span class="role">No other active companies share this industry on Wikidata</span>
+      {% else %}{{ dash() }} <span class="role">{{ comp.note or "Unavailable" }}</span>{% endif %}
+    </div>
+    {% endif %}
     <div class="links">
     {% for l in rec.links %}
       {{ link(l.label ~ " ↗", l.url) }}

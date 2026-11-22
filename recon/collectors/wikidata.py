@@ -84,7 +84,7 @@ WHERE {
     ?article schema:about ?item ;
              schema:isPartOf <https://en.wikipedia.org/> .
   }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
 }
 LIMIT 10000
 """
@@ -117,7 +117,7 @@ SELECT ?kind ?value ?unit ?date ?exchange ?exchangeLabel ?ticker WHERE {
     BIND("operating_income" AS ?kind)
   }
   FILTER(!BOUND(?rank) || ?rank != wikibase:DeprecatedRank)
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en". }
+  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul". }
 }
 """
 
@@ -349,6 +349,7 @@ def _to_record(it: dict) -> dict:
             "exchanges": list(it["exchanges"].values()),
         },
         "industry": list(it["industry"].values()),
+        "industry_ids": {q: label for ref, label in it["industry"].items() if (q := _qid(ref))},
         "founded": _founded(it["inception"]),
         "headquarters": list(it["headquarters"].values()),
         "key_people": people,

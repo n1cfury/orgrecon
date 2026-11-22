@@ -4,8 +4,8 @@ Give it a company domain. It writes a standalone HTML report with three
 sections:
 
 - **Business info**: name, type, industry (including the SEC SIC code),
-  company size, founding date, HQ, SEC registration, key people, and a
-  table of likely regulations.
+  company size, founding date, HQ, SEC registration, key people, a
+  table of likely regulations, and up to 3 potential competitors.
 - **Financials** (public companies only): trading symbol, revenue,
   operating income, employee count, and the quarterly earnings trend.
   Private companies get "Private company, limited information is
@@ -49,7 +49,7 @@ path, port, and leading `www.` are stripped.
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
 | `--no-audit` | off | Don't record this run in the request history |
 | `--history [N]` | 20 | Print the last N runs from the request history and exit |
-| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `wayback`, `breach`, `rdap`, `dns`, `asn` |
+| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `competitors`, `wayback`, `breach`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
 |---|---|
@@ -116,6 +116,7 @@ Turn it off for one run with `--no-audit`, or for good with
 | Wikidata SPARQL | `query.wikidata.org` | Identity, business fields, ticker, CIK, employee count, fallback financials |
 | SEC EDGAR | `data.sec.gov`, `www.sec.gov` | US public companies: SIC industry, HQ, listings, filer details, current officers/directors, headcount, revenue, operating income, quarterly net income |
 | Wikipedia | `en.wikipedia.org` | Infobox of the article Wikidata links: key people, industry, products, HQ, listings, revenue, operating income, net income, headcount. Light mode, and the fallback for non-US companies |
+| Wikidata SPARQL (competitors) | `query.wikidata.org` | One more query: companies in the same industries, for the potential competitors list |
 | Wayback Machine | `web.archive.org` | The company's homepage as last archived: schema.org business data (legal name, type, phone, address, services, area served), and public email addresses on the domain. The business source for small private companies Wikidata doesn't know |
 | Have I Been Pwned | `haveibeenpwned.com` | Breaches of accounts from this domain (free breach list, no key) |
 | California AG | `oag.ca.gov` | Every data-breach notice filed with California since 2012 (one CSV request). Covers private companies of any size |
@@ -245,6 +246,19 @@ are SEC registrants or listed on a US exchange. To add a regulation, add an
 entry to `RULES`. The table is an indicative screen for recon, not a legal
 determination.
 
+## Potential competitors
+
+Up to 3 companies that Wikidata lists in the same industries (P452) as
+the company, in one SPARQL request. Candidates are ranked by industries
+shared × sitelinks (Wikipedia articles in how many languages), so an
+established peer beats a one-line stub that shares a broad industry like
+"retail". Dissolved companies, the company's parents and its
+subsidiaries are left out. Each entry shows the website, country,
+description, and the industries it shares. Examples: target.com →
+Walmart, Amazon, IKEA; microsoft.com → Apple, Google, Adobe; tesla.com →
+Toyota, Volkswagen, Mercedes-Benz. Change the count with `LIMIT` in
+`recon/collectors/competitors.py`; skip it with `--skip competitors`.
+
 ## Report
 
 The report is one HTML file with inline CSS. It has no JS and loads no
@@ -334,6 +348,11 @@ company.
   example, Kaiser Permanente's 2024 notices are under "Kaiser Foundation
   Health Plan" and "Kaiser Foundation Hospitals". Check the names listed
   under the badge.
+- **Competitors are an industry match, not market research.** They come
+  from whichever industries Wikidata lists. Sony's are electronics, so
+  it gets Apple, Siemens and Philips rather than Nintendo. Companies with
+  no Wikidata record or no industry on it (small private firms such as
+  dmablaw.com) get none.
 - No caching.
 
 ## Manual checks

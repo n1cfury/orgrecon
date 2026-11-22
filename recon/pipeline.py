@@ -31,10 +31,11 @@ from typing import Any
 import requests
 
 from recon import regulations
-from recon.collectors import (CollectorError, asn, breach, dns, edgar, edgar_profile, rdap,
-                              wayback, wikidata, wikipedia)
+from recon.collectors import (CollectorError, asn, breach, competitors, dns, edgar, edgar_profile,
+                              rdap, wayback, wikidata, wikipedia)
 
-OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "wayback", "breach", "rdap", "dns", "asn")
+OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "competitors", "wayback", "breach", "rdap",
+                    "dns", "asn")
 STALE_SNAPSHOT_DAYS = 730
 
 
@@ -222,6 +223,8 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
         + (wp.get("products") or []),
         public=public, exchanges=[l["exchange"] for l in listings],
         sec_filer=bool(prof and prof["listings"]), sic=rec["sic"])
+    rec["competitors"], a, f = _competitors(report, rec, contact, skip, session)
+    attempted, failed = attempted + a, failed + f
     rec["origin"] = "wikidata"
     report["business"] = rec
     report["_breach_ctx"] = {
@@ -252,6 +255,25 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
         "earnings": fin.get("earnings") or _annual_earnings(wp.get("net_income")),
     }
     return attempted, failed
+
+
+def _competitors(report: dict, rec: dict, contact, skip, session) -> tuple[dict, int, int]:
+    """Same-industry companies from Wikidata: (block, attempted, failed)."""
+    industries = rec.get("industry_ids") or {}
+    block = {"status": "ok", "companies": [], "basis": list(industries.values()), "note": None}
+    if "competitors" in skip:
+        return {**block, "status": "skipped"}, 0, 0
+    if not industries:
+        return {**block, "status": "unavailable",
+                "note": "Wikidata lists no industry for this company"}, 0, 0
+    try:
+        res = competitors.collect(rec["id"], industries, contact=contact, session=session)
+    except CollectorError as exc:
+        report["warnings"].append(f"{exc} — potential competitors unavailable.")
+        return {**block, "status": "error", "note": str(exc)}, 1, 1
+    report["sources"].append(res["source"])
+    block["companies"] = res["competitors"]
+    return block, 1, 0
 
 
 def _humanize(schema_type: str) -> str:
@@ -357,6 +379,8 @@ def _business_from_site(site: dict, snap: dict) -> tuple[dict, dict]:
                   "source": _WEB_SOURCE, "evidence": None, "url": snap["url"]} if emp else None),
         "contact": _contact(site),
         "services": site.get("services") or [],
+        "competitors": {"status": "unavailable", "companies": [], "basis": [],
+                        "note": "No Wikidata record, so no industry to match on"},
     }
     # Types only: marketing copy ("title insurance litigation") misfires.
     rec["regulations"] = regulations.assess(types, public=False, exchanges=[], sec_filer=False)

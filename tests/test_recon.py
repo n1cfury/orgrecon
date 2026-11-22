@@ -72,6 +72,30 @@ def example_rows(industries=(("Q11661", "information technology"),
     return {"head": {"vars": []}, "results": {"bindings": rows}}
 
 
+def competitor_rows():
+    """Two industries shared by Q700001, one by Q700002; Q700003 has no
+    English label; Q700004 ranks last and falls past LIMIT."""
+    ind = WD + "Q11661 " + WD + "Q880371"
+    rows = [
+        {"c": uri("Q700001"), "cLabel": lit("Rival Corp"), "cDescription": lit("big rival"),
+         "inds": lit(ind), "score": lit("200"), "site": lit("https://rival.com.cn/"),
+         "countryLabel": lit("United States")},
+        {"c": uri("Q700001"), "cLabel": lit("Rival Corp"), "inds": lit(ind), "score": lit("200"),
+         "site": lit("https://www.rival.com/"), "countryLabel": lit("Canada")},
+        {"c": uri("Q700001"), "cLabel": lit("Rival Corp"), "inds": lit(ind), "score": lit("200"),
+         "site": lit("https://rival.com/products/widget")},
+        {"c": uri("Q700003"), "cLabel": lit("Q700003"), "inds": lit(WD + "Q11661"),
+         "score": lit("150")},
+        {"c": uri("Q700002"), "cLabel": lit("<b>Peer</b> Inc"), "inds": lit(WD + "Q11661"),
+         "score": lit("90"), "site": lit("javascript:alert(1)"), "countryLabel": lit("Q30")},
+        {"c": uri("Q700005"), "cLabel": lit("Third Co"), "inds": lit(WD + "Q880371"),
+         "score": lit("40"), "site": lit("https://third.example/en/about-us.html")},
+        {"c": uri("Q700004"), "cLabel": lit("Fourth Co"), "inds": lit(WD + "Q880371"),
+         "score": lit("10")},
+    ]
+    return {"head": {"vars": []}, "results": {"bindings": rows}}
+
+
 def facts_rows(cik=True, ticker="EXMP"):
     rows = [
         {"kind": lit("listing"), "exchange": uri("Q82059"), "exchangeLabel": lit("Nasdaq"),
@@ -348,7 +372,7 @@ class FakeSession:
 
     def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
                  rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None,
-                 cdx=None, snapshot=None, hibp=None, caag=None, efts=None):
+                 cdx=None, snapshot=None, hibp=None, caag=None, efts=None, competitors=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
@@ -364,6 +388,7 @@ class FakeSession:
         self.routes["hibp"] = hibp or FakeResp(200, [])
         self.routes["caag"] = caag or FakeResp(200, text=CA_HEADER)
         self.routes["efts"] = efts or FakeResp(200, {"hits": {"hits": []}})
+        self.routes["competitors"] = competitors or FakeResp(200, competitor_rows())
         self.wp_titles = []
         self.zone = ZONE if zone is None else zone
         self.doh = doh  # override: response/exception/list for every DoH call
@@ -372,7 +397,8 @@ class FakeSession:
 
     def get(self, url, params=None, headers=None, timeout=None):
         if "wikidata" in url:
-            key = "facts" if "?kind" in params["query"] else "main"
+            q = params["query"]
+            key = "facts" if "?kind" in q else "competitors" if "?inds" in q else "main"
         elif "haveibeenpwned.com" in url:
             key = "hibp"
         elif "oag.ca.gov" in url:
@@ -1031,9 +1057,52 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("SOX", [g["name"] for g in r["business"]["regulations"]])
         self.assertEqual(r["warnings"], [])
         self.assertEqual([x["name"] for x in r["sources"]],
-                         ["Wikidata", "SEC EDGAR", "Wayback Machine", "Have I Been Pwned",
+                         ["Wikidata", "SEC EDGAR", "Wikidata (same-industry companies)",
+                          "Wayback Machine", "Have I Been Pwned",
                           "California AG breach list", "RDAP", "DNS (DoH)",
                           "Team Cymru IP-to-ASN"])
+
+    def test_competitors(self):
+        s = FakeSession()
+        r = build_report("example.com", contact="x", session=s)
+        comp = r["business"]["competitors"]
+        self.assertEqual(comp["status"], "ok")
+        self.assertEqual(comp["basis"], ["information technology", "computer hardware"])
+        self.assertEqual([c["name"] for c in comp["companies"]],
+                         ["Rival Corp", "<b>Peer</b> Inc", "Third Co"])   # 3 max; no-label item dropped
+        rival = comp["companies"][0]
+        self.assertEqual(rival["website"], "https://www.rival.com/")       # root, shortest host
+        self.assertEqual(rival["countries"], ["United States", "Canada"])
+        self.assertEqual(rival["shared_industries"], ["information technology", "computer hardware"])
+        self.assertEqual(comp["companies"][1]["countries"], [])             # unlabeled QID dropped
+        self.assertEqual(comp["companies"][2]["website"],                  # deep link beats none
+                         "https://third.example/en/about-us.html")
+
+    def test_competitors_skipped_or_no_industry(self):
+        r = build_report("example.com", contact="x", session=FakeSession(),
+                         skip={"competitors"})
+        self.assertEqual(r["business"]["competitors"]["status"], "skipped")
+        self.assertNotIn("Wikidata (same-industry companies)", [x["name"] for x in r["sources"]])
+        s = FakeSession(main=FakeResp(200, example_rows(industries=())))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(r["business"]["competitors"]["status"], "unavailable")
+        self.assertNotIn("competitors", [k for k, *_ in s.calls])
+
+    @mock.patch("recon.http.time.sleep")
+    def test_competitors_error_is_a_warning(self, _sleep):
+        s = FakeSession(competitors=FakeResp(503, {}))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(r["business"]["competitors"]["status"], "error")
+        self.assertTrue(any("potential competitors unavailable" in w for w in r["warnings"]))
+        self.assertIsNotNone(r["financials"])
+
+    def test_competitor_query(self):
+        from recon.collectors import competitors
+        q = competitors.build_query("Q2283")
+        self.assertIn("wd:Q2283 wdt:P452 ?ind", q)
+        self.assertIn("hint:runLast", q)
+        with self.assertRaises(ValueError):
+            competitors.build_query("Q1 } DROP")
 
     def test_cik_resolved_from_ticker(self):
         s = FakeSession(facts=FakeResp(200, facts_rows(cik=False)))
@@ -1215,6 +1284,7 @@ class WebsitePipelineTests(unittest.TestCase):
         self.assertEqual(b["industry"], ["Legal Service"])
         regs = [g["name"] for g in b["regulations"]]
         self.assertEqual(regs, ["ABA Model Rules 1.1 / 1.6(c)"])     # not GLBA from "Title Insurance"
+        self.assertEqual(b["competitors"]["status"], "unavailable")
         self.assertFalse(r["financials"]["public"])
         self.assertEqual(r["infosec"]["emails"]["pattern"]["format"], "flast")
         self.assertEqual(r["warnings"], [])
@@ -1223,7 +1293,7 @@ class WebsitePipelineTests(unittest.TestCase):
                      "No Wikidata record. Built from", "2026-08-01", "+15555550123",
                      "Title Insurance", "Format: flast", "Robert B. Partner",
                      "ABA Model Rules", "Private company, limited information",
-                     "linkedin.com"):
+                     "linkedin.com", "No Wikidata record, so no industry to match on"):
             self.assertIn(want, html, want)
         self.assertNotIn("javascript:", html)
         self.assertNotIn("<b>and</b>", html)
@@ -1339,7 +1409,10 @@ class RenderTests(unittest.TestCase):
                   "Large accelerated filer", "Mike Money", "SEC Forms 3/4", "Atlassian", "letsencrypt.org",
                   "Business info", "Likely regulations", "Financials", "EXMP",
                   "$95.6B", "−$1.25B", "▲ Increase",
-                  "derived: FY − 9 mo", "SEC EDGAR"):
+                  "derived: FY − 9 mo", "SEC EDGAR",
+                  "Potential competitors", 'href="https://www.rival.com/"', "Rival Corp",
+                  "Shared industry: information technology, computer hardware",
+                  "United States, Canada", "&lt;b&gt;Peer&lt;/b&gt; Inc", "Third Co"):
             self.assertIn(s, html, s)
 
     def test_escapes_and_self_contained(self):
