@@ -1,0 +1,15 @@
+# Build context is the repo root; the image only needs the code.
+# Keep reports, history, venvs and secrets out of it.
+.git
+.venv/
+venv/
+**/__pycache__/
+*.py[cod]
+*.html
+!recon/templates/*.html
+*.jsonl
+.env
+.DS_Store
+tests/
+out/
+reports/

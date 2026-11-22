@@ -60,6 +60,43 @@ path, port, and leading `www.` are stripped.
 Environment variables: `RECON_CONTACT` (User-Agent contact) and
 `RECON_DOH_URL` (DNS-over-HTTPS resolver; Cloudflare by default).
 
+## Docker (optional)
+
+Native use above is unchanged; Docker is an alternative that needs
+nothing but Docker Desktop. Everything lives in `docker/`:
+
+```bash
+docker/run.sh scan target.com             # run a lookup (builds the image the first time)
+docker/run.sh scan target.com --light     # any orgrecon.py option works after the domain
+docker/run.sh serve                       # view reports in a browser; asks which port
+docker/run.sh serve --port 9090           # or name the port (also: ORGRECON_PORT=9090)
+docker/run.sh history 10                  # last 10 runs
+docker/run.sh build                       # rebuild the image after code changes
+```
+
+- **Same reports, same history.** The repo folder is mounted into the
+  container, so Docker runs write `<domain>.html` and the request history
+  in the same place as native runs. Container runs are flagged
+  "container" on the history page. `--data DIR` uses another folder.
+- **Port.** A scan opens no port; only `serve` does. The port comes from
+  `--port`, else `ORGRECON_PORT`, else a prompt (suggested: 8765, not
+  8080). Before starting, `run.sh` checks the port is free and says what's
+  using it if not.
+- **Private by default.** The viewer listens on 127.0.0.1, so only this
+  machine can open it; `--public` opens it to your network. It serves only
+  report pages: code, `recon-history.jsonl`, `.env` and subfolders are
+  never served.
+- **Ownership.** The container runs as your UID/GID, so reports stay
+  owner-only (0600) and owned by you.
+- `RECON_CONTACT` and `RECON_DOH_URL` are passed into the container.
+- Prefer Compose? `ORGRECON_PORT=9090 docker compose -f docker/compose.yaml up`
+  serves the viewer, and `docker compose -f docker/compose.yaml run --rm
+  orgrecon scan target.com` runs a lookup. Compose skips run.sh's
+  port-in-use check.
+
+The viewer also runs without Docker: `python docker/serve.py --port 9090`
+(standard library only) serves the reports next to `orgrecon.py`.
+
 ## Report location
 
 Reports are written next to `orgrecon.py` by default. To change that, edit
@@ -269,7 +306,7 @@ emitted only for `https://` URLs.
 ## Layout
 
 ```
-orgrecon.py                      CLI
+orgrecon.py                   CLI
 recon/normalize.py            domain cleanup/validation
 recon/http.py                 shared GET+retry, User-Agent
 recon/collectors/wikidata.py  identity, business, fallback financials
@@ -279,6 +316,7 @@ recon/collectors/wikipedia.py infobox: light mode + non-US fallback
 recon/collectors/rdap.py      registrar / WHOIS
 recon/collectors/dns.py       DoH resolver, records, email posture
 recon/collectors/asn.py       IP -> ASN via Team Cymru
+recon/collectors/competitors.py  same-industry companies (Wikidata)
 recon/regulations.py          regulation rules + size bands (offline)
 recon/audit.py                request history: audit log records, read, summary
 recon/pipeline.py             runs collectors, merges into the report dict
@@ -287,6 +325,9 @@ recon/templates/report.html   report page
 recon/templates/history.html  request-history page
 recon/templates/_style.html   CSS shared by both pages
 tests/test_recon.py           offline tests (mocked HTTP)
+docker/run.sh                 Docker helper: scan, serve (port option), history, build
+docker/serve.py               read-only report viewer (stdlib; works without Docker)
+docker/Dockerfile, entrypoint.sh, compose.yaml  image and Compose setup
 ```
 
 To add a source, write a module in `collectors/`, add a few lines in

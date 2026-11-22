@@ -1,0 +1,19 @@
+# Docker Compose alternative to docker/run.sh. From the repo root:
+#   ORGRECON_PORT=9090 docker compose -f docker/compose.yaml up          # viewer on :9090
+#   docker compose -f docker/compose.yaml run --rm orgrecon scan target.com
+# Reports land in the repo folder (ORGRECON_DATA to change), like native runs.
+# run.sh also checks that the port is free and sets your UID; compose doesn't.
+services:
+  orgrecon:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: orgrecon
+    init: true
+    ports:
+      - "127.0.0.1:${ORGRECON_PORT:-8765}:8765"
+    environment:
+      ORGRECON_HOST_PORT: "${ORGRECON_PORT:-8765}"
+      RECON_CONTACT: "${RECON_CONTACT:-}"
+    volumes:
+      - "${ORGRECON_DATA:-..}:/data"

@@ -1583,5 +1583,127 @@ class CliTests(unittest.TestCase):
         self.assertIn("boom", err)
 
 
+def _load_viewer():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "orgrecon_serve", Path(__file__).resolve().parents[1] / "docker" / "serve.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ViewerTests(unittest.TestCase):
+    """docker/serve.py serves report pages only, never code or the raw log."""
+
+    def setUp(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        self.viewer = _load_viewer()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        for name, body in (("example.com.html", "<h1>Example</h1>"),
+                           ("recon-history.html", "<h1>History</h1>"),
+                           ("recon-history.jsonl", '{"domain":"secret.example"}'),
+                           ("orgrecon.py", "print('code')"), (".env", "KEY=1"),
+                           ("Bad Name.html", "x")):
+            (self.root / name).write_text(body)
+        (self.root / "sub").mkdir()
+        (self.root / "sub" / "inner.com.html").write_text("x")
+        outside = Path(self._tmp.name + "-outside.html")
+        outside.write_text("outside")
+        self.addCleanup(outside.unlink)
+        (self.root / "link.com.html").symlink_to(outside)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.viewer.make_handler(self.root))
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def get(self, path):
+        import urllib.error
+        import urllib.request
+        try:
+            with urllib.request.urlopen(self.base + path) as r:
+                return r.status, r.read().decode(), r.headers
+        except urllib.error.HTTPError as e:
+            return e.code, "", e.headers
+
+    def test_serves_reports_and_index(self):
+        with redirect_stderr(io.StringIO()):
+            code, body, headers = self.get("/example.com.html")
+            self.assertEqual((code, body), (200, "<h1>Example</h1>"))
+            self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+            code, body, _ = self.get("/")
+        self.assertEqual(code, 200)
+        self.assertIn('href="example.com.html"', body)
+        self.assertIn('href="recon-history.html"', body)
+        self.assertNotIn("Bad Name", body)
+
+    def test_refuses_everything_else(self):
+        with redirect_stderr(io.StringIO()):
+            for path in ("/recon-history.jsonl", "/orgrecon.py", "/.env", "/Bad%20Name.html",
+                         "/sub/inner.com.html", "/../etc/passwd", "/%2e%2e/x.html",
+                         "/..%2fexample.com.html", "/link.com.html", "/missing.com.html"):
+                self.assertEqual(self.get(path)[0], 404, path)
+
+    def test_port_validation(self):
+        import argparse
+        self.assertEqual(self.viewer.port_number("9000"), 9000)
+        for bad in ("0", "65536", "80a", ""):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                self.viewer.port_number(bad)
+
+
+class RunScriptTests(unittest.TestCase):
+    """docker/run.sh in dry-run mode: prints the docker command, runs nothing."""
+
+    SCRIPT = Path(__file__).resolve().parents[1] / "docker" / "run.sh"
+
+    def run_sh(self, *args, env=None):
+        import os
+        e = {k: v for k, v in os.environ.items() if not k.startswith("ORGRECON_")}
+        e.update({"ORGRECON_DRY_RUN": "1", **(env or {})})
+        return subprocess.run(["bash", str(self.SCRIPT), *args], capture_output=True,
+                              text=True, env=e, stdin=subprocess.DEVNULL, timeout=30)
+
+    def free_port(self):
+        import socket
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return s.getsockname()[1]
+
+    def test_serve_port_option_env_and_default(self):
+        p = self.free_port()
+        out = self.run_sh("serve", "--port", str(p)).stdout
+        self.assertIn(f"-p 127.0.0.1:{p}:8765", out)
+        out = self.run_sh("serve", env={"ORGRECON_PORT": str(p)}).stdout
+        self.assertIn(f"-p 127.0.0.1:{p}:8765", out)
+        out = self.run_sh("--public", "serve", "--port", str(p)).stdout
+        self.assertIn(f"-p 0.0.0.0:{p}:8765", out)
+
+    def test_rejects_bad_or_busy_port(self):
+        import socket
+        r = self.run_sh("serve", "--port", "70000")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("isn't a port number", r.stderr)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            s.listen()
+            busy = s.getsockname()[1]
+            r = self.run_sh("serve", "--port", str(busy))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn(f"port {busy} is already in use", r.stderr)
+
+    def test_scan_mounts_data_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = self.run_sh("--data", d, "scan", "example.com", "--light")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertRegex(r.stdout, r"-v \S+:/data orgrecon scan example.com --light")
+        self.assertNotIn(" -p ", r.stdout)                   # scans publish no port
+        self.assertEqual(self.run_sh("scan").returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
