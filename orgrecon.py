@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """orgrecon: domain -> business, financial and infosec recon -> standalone HTML report.
 
-Usage: python orgrecon.py <domain> [--light] [--contact <email>] [--out-dir <dir>] [--skip <source> ...]
+Usage: python orgrecon.py <domain> [--light] [--active] [--contact <email>] [--out-dir <dir>] [--skip <source> ...]
        python orgrecon.py --history [N]
 """
 from __future__ import annotations
@@ -71,6 +71,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="skip a source (repeatable), e.g. --skip sec --skip asn")
     ap.add_argument("--light", action="store_true",
                     help="use the Wikipedia infobox instead of SEC EDGAR (1 request instead of ~30)")
+    ap.add_argument("--active", action="store_true",
+                    help="read the company's live newsroom for press releases (contacts the "
+                         "company's servers; default: archived copy only)")
     ap.add_argument("--no-audit", action="store_true",
                     help="don't record this run in the request history")
     ap.add_argument("--history", nargs="?", type=int, const=20, metavar="N",
@@ -83,8 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.domain:
         ap.error("a domain is required (or use --history)")
 
+    mode = ("light" if args.light else "full") + ("+active" if args.active else "")
     run = Run(out_dir, enabled=AUDIT and not args.no_audit, queried=args.domain,
-              mode="light" if args.light else "full", skipped=args.skip)
+              mode=mode, skipped=args.skip)
 
     try:
         domain = normalize_domain(args.domain)
@@ -94,8 +98,10 @@ def main(argv: list[str] | None = None) -> int:
     run.domain = domain
 
     try:
+        if args.active:
+            print(f"note: --active: {domain}'s own website will be contacted.", file=sys.stderr)
         result = build_report(domain, contact=args.contact, skip=set(args.skip),
-                              light=args.light)
+                              light=args.light, active=args.active)
     except CollectorError as exc:  # defensive: pipeline catches per source
         print(f"error: {exc}", file=sys.stderr)
         return run.finish("error", EXIT_SOURCE_ERROR)

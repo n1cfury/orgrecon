@@ -353,6 +353,15 @@ def wp_parse(text, title="Example Corp"):
     return {"parse": {"title": title, "pageid": 1, "text": text}}
 
 
+def google_rss(items):
+    """items: (title, source_host, pubDate)."""
+    body = "".join(
+        f"<item><title>{t} - Src</title><link>https://news.google.com/rss/articles/{i}</link>"
+        f"<pubDate>{d}</pubDate><source url=\"https://{h}\">Src</source></item>"
+        for i, (t, h, d) in enumerate(items))
+    return f"<?xml version=\"1.0\"?><rss><channel>{body}</channel></rss>"
+
+
 class FakeResp:
     def __init__(self, status, payload=None, headers=None, text=None):
         self.status_code = status
@@ -372,7 +381,8 @@ class FakeSession:
 
     def __init__(self, main=None, facts=None, sec=None, tickers=None, bootstrap=None,
                  rdap=None, zone=None, doh=None, subs=None, archive=None, wikipedia=None,
-                 cdx=None, snapshot=None, hibp=None, caag=None, efts=None, competitors=None):
+                 cdx=None, snapshot=None, hibp=None, caag=None, efts=None, competitors=None,
+                 google=None, live=None):
         self.routes = {"main": main or FakeResp(200, example_rows()),
                        "facts": facts or FakeResp(200, facts_rows()),
                        "sec": sec or FakeResp(200, companyfacts()),
@@ -389,6 +399,10 @@ class FakeSession:
         self.routes["caag"] = caag or FakeResp(200, text=CA_HEADER)
         self.routes["efts"] = efts or FakeResp(200, {"hits": {"hits": []}})
         self.routes["competitors"] = competitors or FakeResp(200, competitor_rows())
+        self.routes["google"] = google or FakeResp(200, text=google_rss([]))
+        self.routes["live"] = live or FakeResp(200, text=SITE_HTML)
+        self.google_queries = []
+        self.efts_all = []
         self.wp_titles = []
         self.zone = ZONE if zone is None else zone
         self.doh = doh  # override: response/exception/list for every DoH call
@@ -403,16 +417,20 @@ class FakeSession:
             key = "hibp"
         elif "oag.ca.gov" in url:
             key = "caag"
+        elif "news.google.com" in url:
+            key = "google"
+            self.google_queries.append(params["q"])
         elif "efts.sec.gov" in url:
             key = "efts"
             self.efts_params = params
+            self.efts_all.append(params)
         elif "web.archive.org/cdx" in url:
             key = "cdx"
         elif "web.archive.org/web/" in url:
             key = "snapshot"
             self.calls.append((key, url, timeout))
             r = self.routes[key]
-            r = r.pop(0) if isinstance(r, list) else r
+            r = r.pop(0) if isinstance(r, list) else r(url) if callable(r) else r
             if isinstance(r, Exception):
                 raise r
             return r
@@ -439,6 +457,14 @@ class FakeSession:
             return r
         elif "data.sec.gov/submissions" in url:
             key = "subs"
+        elif re.match(r"https://(www\.)?example\.com/", url):
+            key = "live"
+            self.calls.append((key, url, timeout))
+            r = self.routes[key]
+            r = r(url) if callable(r) else r
+            if isinstance(r, Exception):
+                raise r
+            return r
         elif "dns-query" in url:
             self.calls.append(("dns", headers, timeout))
             self.dns_names.append((params["name"], params["type"]))
@@ -454,6 +480,8 @@ class FakeSession:
         r = self.routes[key]
         if isinstance(r, list):
             r = r.pop(0)
+        elif callable(r):
+            r = r(url, params)
         if isinstance(r, Exception):
             raise r
         return r
@@ -1058,7 +1086,8 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(r["warnings"], [])
         self.assertEqual([x["name"] for x in r["sources"]],
                          ["Wikidata", "SEC EDGAR", "Wikidata (same-industry companies)",
-                          "Wayback Machine", "Have I Been Pwned",
+                          "Wayback Machine", "Google News (wire services)",
+                          "SEC 8-K Item 5.02", "Have I Been Pwned",
                           "California AG breach list", "RDAP", "DNS (DoH)",
                           "Team Cymru IP-to-ASN"])
 
@@ -1397,6 +1426,279 @@ class BreachPipelineTests(unittest.TestCase):
         self.assertIn("Breach check skipped", render_report(r))
 
 
+def submissions_502(rows_502):
+    """submissions() plus 8-K rows with an items column: (filed, items, doc)."""
+    d = submissions()
+    rec = d["filings"]["recent"]
+    rec["items"] = [""] * len(rec["form"])
+    for n, (filed, items, doc) in enumerate(rows_502):
+        rec["accessionNumber"].append(f"0000999999-26-0009{n:02d}")
+        rec["form"].append("8-K")
+        rec["filingDate"].append(filed)
+        rec["reportDate"].append(filed)
+        rec["primaryDocument"].append(doc)
+        rec["items"].append(items)
+    return d
+
+
+EIGHTK_502 = """<html><body><p>Item 5.02 Departure of Directors or Certain Officers; Election of
+Directors; Appointment of Certain Officers; Compensatory Arrangements of Certain Officers.</p>
+<p>On {day}, Example Corp, Inc. (the &#8220;Company&#8221;) announced that Jane Q. Doe will
+retire as Chief Financial Officer. The Board appointed Mr. John Roe as interim CFO.</p>
+<p>Item 9.01 Financial Statements and Exhibits.</p><p>SIGNATURES</p></body></html>"""
+
+EIGHTK_PAY = """<html><body><p>Item 5.02 Departure of Directors or Certain Officers; Election of
+Directors; Appointment of Certain Officers; Compensatory Arrangements of Certain Officers.</p>
+<p>On May 1, 2026, the Company and its Chief Executive Officer entered into an amendment to his
+employment agreement providing severance on termination without cause.</p>
+<p>The Compensation Committee approved bonuses for the named executive officers.</p>
+<p>SIGNATURES</p></body></html>"""
+
+
+def archive_502(url):
+    if url.endswith("lead-8k.htm"):
+        return FakeResp(200, text=EIGHTK_502.format(day="May 1, 2026"))
+    if url.endswith("pay-8k.htm"):
+        return FakeResp(200, text=EIGHTK_PAY)
+    return archive_route(url)
+
+
+NEWS_HOME = """<html><head>
+<link rel="alternate" type="application/rss+xml" href="/feed/">
+<link rel="alternate" type="application/rss+xml" href="/comments/feed/">
+<link rel="alternate" type="application/rss+xml" href="https://evil.test/feed">
+</head><body>
+<a href="/about">About</a> <a href="/newsroom">Newsroom</a> <a href="https://news.example.com/press-releases">Press</a>
+<a href="https://other.test/news">News</a> <a href="/news/2026/05/some-long-article-slug-here">x</a>
+</body></html>"""
+
+RSS = """<?xml version="1.0"?><rss><channel>
+<item><title>Example Corp Names Jane Doe Chief Executive Officer</title><link>https://example.com/news/ceo</link>
+<pubDate>Tue, 05 May 2026 13:00:00 GMT</pubDate></item>
+<item><title>Example Corp Reports Results</title><link>https://example.com/news/q1</link>
+<pubDate>Tue, 14 Apr 2026 13:00:00 GMT</pubDate></item>
+</channel></rss>"""
+
+ATOM = """<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">
+<entry><title>Atom &amp; Co Launches Widget</title><link href="https://example.com/a"/>
+<updated>2025-11-02T10:00:00Z</updated></entry></feed>"""
+
+NEWSROOM_HTML = """<html><body>
+<div><span>March 3, 2026</span><a href="/news/widget-launch">Example Corp Launches the New Widget Line Today</a></div>
+<div><span>2026-02-01</span><a href="https://techpress.test/story">Coverage: Example Corp Has a Very Good Year</a></div>
+<div><a href="/news/undated">Example Corp Undated Headline Without Any Date</a></div>
+</body></html>"""
+
+
+class PressTests(unittest.TestCase):
+    def setUp(self):
+        from recon.collectors import press
+        self.press = press
+
+    def test_parse_date(self):
+        p = self.press.parse_date
+        self.assertEqual(p("Tue, 05 May 2026 13:00:00 GMT"), "2026-05-05")
+        self.assertEqual(p("2025-11-02T10:00:00Z"), "2025-11-02")
+        self.assertEqual(p("Posted Sept. 9, 2025 by staff"), "2025-09-09")
+        self.assertEqual(p("3/14/2026"), "2026-03-14")
+        self.assertIsNone(p("2026-02-30"))
+        self.assertIsNone(p("no date here"))
+        self.assertIsNone(p(None))
+
+    def test_find_newsroom_same_site_only(self):
+        links = self.press.find_newsroom(NEWS_HOME, "https://www.example.com/", "example.com")
+        self.assertEqual(links["feeds"], ["https://www.example.com/feed/"])   # no comments, no evil.test
+        self.assertEqual(links["newsroom"][0], "https://news.example.com/press-releases")
+        self.assertIn("https://www.example.com/newsroom", links["newsroom"])
+        self.assertFalse(any("other.test" in u or "slug" in u for u in links["newsroom"]))
+
+    def test_parse_rss_and_atom(self):
+        items = self.press.parse_feed(RSS, "example.com")
+        self.assertEqual([(i["date"], i["url"]) for i in items],
+                         [("2026-05-05", "https://example.com/news/ceo"),
+                          ("2026-04-14", "https://example.com/news/q1")])
+        atom = self.press.parse_feed(ATOM, "example.com")
+        self.assertEqual((atom[0]["title"], atom[0]["date"]), ("Atom & Co Launches Widget", "2025-11-02"))
+        self.assertEqual(self.press.parse_feed("<html>not xml", "example.com"), [])
+
+    def test_parse_newsroom_dated_same_site_links(self):
+        items = self.press.parse_newsroom(NEWSROOM_HTML, "https://example.com/newsroom", "example.com")
+        self.assertEqual([(i["title"], i["date"]) for i in items],
+                         [("Example Corp Launches the New Widget Line Today", "2026-03-03")])
+
+    def test_google_keeps_company_releases_only(self):
+        rss = google_rss([
+            ("Example Corp Appoints New CFO", "www.businesswire.com", "Mon, 04 May 2026 12:00:00 GMT"),
+            ("Acme Announces Deal With Example Corp", "www.prnewswire.com", "Mon, 04 May 2026 12:00:00 GMT"),
+            ("Example Corp stock jumps", "www.reuters.com", "Mon, 04 May 2026 12:00:00 GMT"),
+            ("Example Widget | Fast and safe", "example.com", "Mon, 04 May 2026 12:00:00 GMT"),
+            ("Example Corp Opens Office", "example.com", "Sun, 03 May 2026 12:00:00 GMT"),
+            ("Example Corp Tips", "edge.prnewswire.com", "Sun, 03 May 2026 12:00:00 GMT"),
+        ])
+        keys = self.press.name_keys(["Example Corp", "Example Corp Inc."])
+        items = self.press.parse_google(rss, keys, "example.com")
+        self.assertEqual([(i["title"], i["source"]) for i in items],
+                         [("Example Corp Appoints New CFO", "Business Wire"),
+                          ("Example Corp Opens Office", "Company website")])
+
+    def test_google_query(self):
+        q = self.press.google_query(["Example Corp", "Example Corp", None], "example.com")
+        self.assertEqual(q, '("Example Corp") (site:prnewswire.com OR site:businesswire.com '
+                            'OR site:globenewswire.com OR site:example.com)')
+
+
+class LeadershipTests(unittest.TestCase):
+    def setUp(self):
+        from recon.collectors import leadership
+        self.L = leadership
+
+    def test_summary_keeps_changes_drops_pay(self):
+        text = edgar_profile.html_to_text(EIGHTK_502.format(day="May 1, 2026"))
+        self.assertEqual(self.L.summarize_502(text),
+                         "On May 1, 2026, Example Corp, Inc. (the “Company”) announced that "
+                         "Jane Q. Doe will retire as Chief Financial Officer.")
+        self.assertIsNone(self.L.summarize_502(edgar_profile.html_to_text(EIGHTK_PAY)))
+        self.assertIsNone(self.L.summarize_502(
+            "Item 5.02 Ms. Roe has not yet been named to a Board committee. SIGNATURES"))
+
+    def test_strong_verb_beats_weak(self):
+        t = ("Item 5.02 The Company named a new Board committee chair. "
+             "Separately, the Board elected Sam Poe as a director. SIGNATURES")
+        self.assertTrue(self.L.summarize_502(t).startswith("Separately, the Board elected"))
+
+    def test_release_headlines(self):
+        ev = self.L.from_releases([
+            {"title": "Example Corp Appoints Jane Doe Chief Revenue Officer", "date": "2026-01-02",
+             "url": "u", "source": "Business Wire"},
+            {"title": "Example Corp Names Best Places to Work", "date": "2026-01-03"},
+            {"title": "Example Corp CEO Steps Down", "date": None}])
+        self.assertEqual([e["summary"] for e in ev], ["Example Corp Appoints Jane Doe Chief Revenue Officer"])
+        self.assertEqual(ev[0]["source"], "Press release (Business Wire)")
+
+    def test_from_index(self):
+        today = date(2026, 12, 14)
+        idx = edgar_profile.recent_filings(submissions_502([
+            ("2026-05-01", "5.02,9.01", "lead-8k.htm"), ("2022-01-01", "5.02", "old-8k.htm"),
+            ("2026-06-01", "7.01", "other-8k.htm"), ("2026-07-01", "5.02", "../evil.htm")]))
+        got = self.L.from_index("999999", idx, today)
+        self.assertEqual([f["date"] for f in got], ["2026-05-01"])
+        self.assertTrue(got[0]["url"].startswith("https://www.sec.gov/Archives/edgar/data/999999/"))
+        big = [{"form": "4", "filingDate": "2026-01-01"}] * 1000    # index doesn't reach back 3 years
+        self.assertIsNone(self.L.from_index("999999", big, today))
+
+    def test_assess_colors(self):
+        today = date(2026, 12, 14)
+        def st(d, checked=("SEC 8-K Item 5.02",)):
+            ev = [{"date": d, "summary": "x"}] if d else []
+            a = self.L.assess(ev, list(checked), today=today)
+            return a["status"], a["when"]
+        self.assertEqual(st("2026-01-10"), ("red", "Jan 2026"))
+        self.assertEqual(st("2025-12-14"), ("red", "Dec 2025"))
+        self.assertEqual(st("2025-12-13"), ("yellow", "Dec 2025"))
+        self.assertEqual(st("2023-12-14"), ("yellow", "Dec 2023"))
+        self.assertEqual(st("2023-12-13"), ("green", "Dec 2023"))
+        self.assertEqual(st(None), ("green", "none since Dec 2023"))
+        self.assertEqual(st(None, checked=()), ("unknown", "not enough data"))
+        self.assertEqual(st("2026-01-10", checked=()), ("red", "Jan 2026"))  # a found change still counts
+
+
+class PressLeadershipPipelineTests(unittest.TestCase):
+    def test_full_run_uses_filing_index_and_wires(self):
+        s = FakeSession(subs=FakeResp(200, submissions_502([
+                            (_ago(30), "5.02,9.01", "lead-8k.htm"), (_ago(60), "5.02", "pay-8k.htm")])),
+                        archive=archive_502,
+                        google=FakeResp(200, text=google_rss([
+                            ("Example Corp Launches Widget", "www.prnewswire.com", "Mon, 04 May 2026 12:00:00 GMT"),
+                            ("Example Corp Appoints Jane Doe Chief Revenue Officer", "www.businesswire.com",
+                             "Fri, 01 May 2026 12:00:00 GMT")])))
+        r = build_report("example.com", contact="x", session=s)
+        ld, pr = r["leadership"], r["press"]
+        self.assertEqual(ld["status"], "red")
+        self.assertEqual(ld["checked"], ["SEC 8-K Item 5.02", "Press releases"])
+        self.assertIn("will retire as Chief Financial Officer", ld["events"][0]["summary"])
+        self.assertNotIn("severance", " ".join(e["summary"] for e in ld["events"]))
+        self.assertEqual([e for e in s.efts_all if "q" not in e], [])   # no extra search: index used
+        self.assertEqual(pr["origin"], "google")
+        self.assertEqual(len(pr["shown"]), 2)
+        self.assertEqual(len(s.google_queries), 2)                        # releases + leadership terms
+        self.assertIn('"example"', s.google_queries[0].lower())
+        self.assertFalse(r["active"])
+        self.assertNotIn("live", [c[0] for c in s.calls])
+
+    def test_light_mode_searches_sec(self):
+        s = FakeSession(efts=FakeResp(200, {"hits": {"hits": [
+            {"_id": "0000999999-26-000900:lead-8k.htm",
+             "_source": {"form": "8-K", "items": ["5.02"], "file_date": _ago(500)}},
+            {"_id": "0000999999-26-000901:amend.htm",
+             "_source": {"form": "8-K/A", "items": ["5.02"], "file_date": _ago(10)}}]}}),
+            archive=archive_502)
+        r = build_report("example.com", contact="x", session=s, light=True)
+        self.assertEqual(r["leadership"]["status"], "yellow")
+        self.assertEqual(len(r["leadership"]["events"]), 1)                # 8-K/A skipped
+        self.assertTrue(any(e.get("forms") == "8-K" and "q" not in e for e in s.efts_all))
+
+    def test_website_feed_passive(self):
+        def snap(url):
+            return FakeResp(200, text=RSS if "/feed/" in url else NEWS_HOME)
+        def cdx(url, params):          # each URL's own capture
+            u = params["url"]
+            return FakeResp(200, [["timestamp", "original"],
+                                  ["20260801120000", u if "://" in u else "https://" + u]])
+        s = FakeSession(cdx=cdx, snapshot=snap)
+        r = build_report("example.com", contact="x", session=s)
+        pr = r["press"]
+        self.assertEqual(pr["origin"], "website")
+        self.assertEqual(pr["newsroom"], "https://example.com/feed/")
+        self.assertEqual(pr["captured"], "2026-08-01")
+        self.assertNotIn("live", [c[0] for c in s.calls])
+
+    def test_active_reads_live_site(self):
+        def live(url):
+            return FakeResp(200, text=RSS if url.endswith("/feed/") else NEWS_HOME)
+        s = FakeSession(live=live)
+        r = build_report("example.com", contact="x", session=s, active=True)
+        self.assertTrue(r["active"])
+        self.assertEqual(r["press"]["origin"], "website")
+        self.assertEqual([c[1] for c in s.calls if c[0] == "live"],
+                         ["https://example.com/", "https://example.com/feed/"])
+        self.assertIn("Company newsroom (live)", [x["name"] for x in r["sources"]])
+        ld = r["leadership"]
+        self.assertTrue(any("Names Jane Doe Chief Executive" in e["summary"] for e in ld["events"]))
+
+    def test_skip_and_no_identity(self):
+        s = FakeSession()
+        r = build_report("example.com", contact="x", session=s, skip={"press", "leadership"})
+        self.assertEqual((r["press"]["status"], r["leadership"]["status"]), ("skipped", "skipped"))
+        self.assertEqual(s.google_queries, [])
+        s = FakeSession(main=FakeResp(200, {"results": {"bindings": []}}))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertEqual(s.google_queries, [])          # nothing identified the company: no search
+        self.assertEqual(r["leadership"]["status"], "unknown")
+
+    def test_google_down_is_a_warning(self):
+        s = FakeSession(google=FakeResp(503))
+        r = build_report("example.com", contact="x", session=s)
+        self.assertTrue(any("press releases" in w for w in r["warnings"]))
+        self.assertEqual(r["press"]["status"], "none")
+
+    def test_render(self):
+        s = FakeSession(subs=FakeResp(200, submissions_502([(_ago(30), "5.02", "lead-8k.htm")])),
+                        archive=archive_502,
+                        google=FakeResp(200, text=google_rss([
+                            ("Example Corp <b>Launches</b> Widget", "www.prnewswire.com",
+                             "Mon, 04 May 2026 12:00:00 GMT")])))
+        r = build_report("example.com", contact="x", session=s)
+        html = render_report(r)
+        self.assertRegex(html, r'<h3 class="lead lead-red">Leadership Changes <span aria-hidden="true">→</span> \w{3} \d{4}</h3>')
+        self.assertIn("Press releases", html)
+        self.assertIn('href="https://news.google.com/rss/articles/0"', html)
+        self.assertNotIn("<b>Launches</b>", html)                      # escaped
+        self.assertIn("PR Newswire", html)
+        r["leadership"] = {"status": "unknown", "when": "not enough data", "events": [],
+                           "checked": [], "total": 0, "window_years": 3}
+        self.assertIn('class="lead lead-gray">Leadership Changes <span aria-hidden="true">→</span> not enough data', render_report(r))
+
+
 class RenderTests(unittest.TestCase):
     def setUp(self):
         self.r = build_report("example.com", contact="x", session=FakeSession())
@@ -1499,6 +1801,19 @@ class CliTests(unittest.TestCase):
             code, out, _ = self._run("example.com", "--light", "--contact", "x", "--out-dir", d)
             self.assertEqual(code, 0)
             sec.assert_not_called()
+
+    def test_active_flag(self):
+        import json
+        from recon import audit
+        s = FakeSession()
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch("recon.pipeline.requests.Session", return_value=s):
+            code, out, err = self._run("example.com", "--active", "--contact", "x", "--out-dir", d)
+            self.assertEqual(code, 0)
+            self.assertIn("will be contacted", err)
+            self.assertIn("https://example.com/", [c[1] for c in s.calls if c[0] == "live"])
+            rec = json.loads((Path(d) / audit.LOG_NAME).read_text().splitlines()[-1])
+            self.assertEqual(rec["mode"], "full+active")
 
     def test_history_logs_every_run(self):
         import json

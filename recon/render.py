@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -74,6 +75,17 @@ def _num(v: Any) -> str:
 
 _env.filters["money"] = _money
 _env.filters["num"] = _num
+
+
+def _month(iso: Any) -> str:
+    """"2026-09-10" -> "Sep 2026"."""
+    try:
+        return datetime.strptime(str(iso)[:7], "%Y-%m").strftime("%b %Y")
+    except ValueError:
+        return str(iso or "")
+
+
+_env.filters["month"] = _month
 
 
 def render_report(result: dict[str, Any]) -> str:

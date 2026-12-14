@@ -13,6 +13,44 @@
 {% macro yoy(t) %}{% if t == "increase" %} <span class="up" title="Up year over year">▲</span>{% elif t == "decrease" %} <span class="down" title="Down year over year">▼</span>{% endif %}{% endmacro %}
 {% macro dash() %}<span class="empty">—</span>{% endmacro %}
 {% macro link(text, url) %}{% set u = url | safe_url %}{% if u %}<a href="{{ u }}" rel="noopener noreferrer">{{ text }}</a>{% else %}{{ text }}{% endif %}{% endmacro %}
+{% macro news_sections() %}
+    {% set ld = r.get("leadership") %}
+    {% if ld %}
+    <div class="sub">
+      {% set lc = {"red": "lead-red", "yellow": "lead-yellow", "green": "lead-green"}.get(ld.status, "lead-gray") %}
+      <h3 class="lead {{ lc }}">Leadership Changes <span aria-hidden="true">→</span> {{ ld.when }}</h3>
+      {% if ld.status == "skipped" %}<span class="role">Skipped (--skip leadership)</span>
+      {% elif ld.events %}
+      <table class="kv">
+      {% for e in ld.events %}
+        <tr><th>{{ e.date | month }}</th><td>{{ e.summary }}<div class="role">{{ link(e.source, e.url) }}</div></td></tr>
+      {% endfor %}
+      </table>
+      {% if ld.total > ld.events | length %}<p class="note">Showing the newest {{ ld.events | length }} of {{ ld.total }}.</p>{% endif %}
+      {% for n in ld.get("notes") or [] %}<p class="note">{{ n }}</p>{% endfor %}
+      {% elif ld.status == "green" %}<span class="role">No leadership change found in the last {{ ld.window_years }} years.</span>
+      {% else %}<span class="role">No SEC filings or press releases cover this company.</span>{% endif %}
+      {% if ld.status != "skipped" %}
+      <p class="note">From {{ (ld.checked | join(" and ")) or "no source" }}. SEC Item 5.02 filings that only cover pay are left out; press releases count when the headline names an appointment or departure. Red = within 12 months, yellow = 12–36 months, green = none in 36 months, gray = not enough data.</p>
+      {% endif %}
+    </div>
+    {% endif %}
+    {% set pr = r.get("press") %}
+    {% if pr %}
+    <div class="sub">
+      <h3>Press releases</h3>
+      {% if pr.shown %}
+      <ul class="press">
+      {% for i in pr.shown %}
+        <li>{{ link(i.title, i.url) }}<div class="role">{% if i.date %}{{ i.date }} · {% endif %}{{ i.source }}</div></li>
+      {% endfor %}
+      </ul>
+      <p class="note">{% if pr.newsroom %}Newsroom: {{ link(pr.newsroom, pr.newsroom) }}{% if r.active %} (live site, --active){% elif pr.captured %} (archived {{ pr.captured }}){% endif %}. {% endif %}{% if pr.google_checked %}Wire services (PR Newswire, Business Wire, GlobeNewswire) via Google News, headlines starting with the company's name.{% endif %}</p>
+      {% elif pr.status == "skipped" %}<span class="role">Skipped (--skip press)</span>
+      {% else %}{{ dash() }} <span class="role">No press releases found on the company's {{ "live" if r.active else "archived" }} website{% if pr.google_checked %} or the wire services{% endif %}.</span>{% endif %}
+    </div>
+    {% endif %}
+{% endmacro %}
 {% if r.business %}
 {% set rec = r.business %}
   <h2 class="section">Business info</h2>
@@ -22,7 +60,7 @@
       {% if rec.get("alternate_name") %}<div class="role">Also known as {{ rec.alternate_name }}</div>{% endif %}
       {% if rec.description %}<p class="desc">{{ rec.description }}</p>{% endif %}
       <div class="domain">{{ r.domain }}</div>
-      {% if rec.get("origin") == "website" %}<p class="note">No Wikidata record. Built from the company's homepage as archived by the Wayback Machine on {{ rec.snapshot.date }}; nothing was fetched from the company's own servers.</p>{% endif %}
+      {% if rec.get("origin") == "website" %}<p class="note">No Wikidata record. Built from the company's homepage as archived by the Wayback Machine on {{ rec.snapshot.date }}{% if r.active %}. Press releases were read from the live site (--active).{% else %}; nothing was fetched from the company's own servers.{% endif %}</p>{% endif %}
     </header>
     <table>
       <tr><th>Type</th><td>
@@ -71,6 +109,7 @@
         {% else %}{{ dash() }}{% endif %}
       </td></tr>
     </table>
+    {{ news_sections() }}
     <div class="sub">
       <h3>Likely regulations</h3>
       {% if rec.regulations %}
@@ -170,6 +209,7 @@
       <p class="desc">Wikidata was skipped; business and financial info not collected.</p>
     {% endif %}
     </div>
+    {{ news_sections() }}
   </div>
 {% endif %}
 

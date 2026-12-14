@@ -60,7 +60,7 @@ def collect(cik: str | None, ticker: str | None = None, contact: str | None = No
     ua = user_agent(contact)
     out: dict[str, Any] = {"source": _source(), "cik": None, "profile": None, "officers": [],
                            "headcount": None, "financials": None, "notes": [],
-                           "cyber_events": None}
+                           "cyber_events": None, "filings": None}
     if not cik and ticker:
         cik = resolve_cik(ticker, session, ua)
     if not cik:
@@ -71,6 +71,7 @@ def collect(cik: str | None, ticker: str | None = None, contact: str | None = No
     out["profile"] = profile.parse_submissions(subs, cik)
     filings = profile.recent_filings(subs)
     out["cyber_events"] = breach.sec_from_filings(cik, filings)   # 8-K Item 1.05, no extra request
+    out["filings"] = filings                                      # leadership: 8-K Item 5.02
 
     facts = None
     try:

@@ -59,9 +59,10 @@ def get_json(session: requests.Session, url: str, *, ua: str, source: str,
 
 
 def get_text(session: requests.Session, url: str, *, ua: str, source: str,
-             accept: str = "text/html,application/xml,text/xml,*/*") -> str:
+             accept: str = "text/html,application/xml,text/xml,*/*",
+             params: dict | None = None) -> str:
     """GET a document as text, refusing anything over MAX_TEXT_BYTES."""
-    resp = _get(session, url, ua=ua, source=source, accept=accept)
+    resp = _get(session, url, ua=ua, source=source, params=params, accept=accept)
     content = getattr(resp, "content", None)
     if content is None:
         content = (resp.text or "").encode("utf-8")

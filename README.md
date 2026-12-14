@@ -36,6 +36,7 @@ export RECON_CONTACT="<your-email>"     # or pass --contact
 python orgrecon.py <domain>
 # -> <domain>.html, next to orgrecon.py
 python orgrecon.py <domain> --light        # Wikipedia instead of SEC: 1 request, not ~30
+python orgrecon.py <domain> --active       # also read the company's live newsroom (contacts it)
 python orgrecon.py --history               # last 20 runs from the request history
 ```
 
@@ -47,9 +48,10 @@ path, port, and leading `www.` are stripped.
 | `--contact` | `$RECON_CONTACT` | Contact info for the User-Agent string |
 | `--out-dir` | `OUTPUT_DIR` in `orgrecon.py` | Where reports are written for this run. Overrides the setting below |
 | `--light` | off | Use the Wikipedia infobox instead of SEC EDGAR, to stay well clear of SEC rate limits. You lose the SIC code, Forms 3/4 officers, 10-K headcount evidence, and the quarterly trend; you get Wikipedia's key people, headcount, and annual figures with a year-over-year trend instead |
+| `--active` | off | Read the company's live website for press releases instead of its Wayback Machine copy. The only option that contacts the target: its web logs see your IP and the User-Agent (with your contact address). The history records the run as `full+active` / `light+active` |
 | `--no-audit` | off | Don't record this run in the request history |
 | `--history [N]` | 20 | Print the last N runs from the request history and exit |
-| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `competitors`, `wayback`, `breach`, `rdap`, `dns`, `asn` |
+| `--skip <source>` | none | Skip a source. Repeatable. Values: `wikidata`, `sec`, `wikipedia`, `competitors`, `wayback`, `press`, `leadership`, `breach`, `rdap`, `dns`, `asn` |
 
 | Exit | Meaning |
 |---|---|
@@ -155,6 +157,9 @@ Turn it off for one run with `--no-audit`, or for good with
 | Wikipedia | `en.wikipedia.org` | Infobox of the article Wikidata links: key people, industry, products, HQ, listings, revenue, operating income, net income, headcount. Light mode, and the fallback for non-US companies |
 | Wikidata SPARQL (competitors) | `query.wikidata.org` | One more query: companies in the same industries, for the potential competitors list |
 | Wayback Machine | `web.archive.org` | The company's homepage as last archived: schema.org business data (legal name, type, phone, address, services, area served), and public email addresses on the domain. The business source for small private companies Wikidata doesn't know |
+| Company newsroom | `web.archive.org` (default), the company's own site (`--active`) | Press releases: the newsroom page or RSS/Atom feed linked from the homepage |
+| Google News RSS | `news.google.com` | Press releases from PR Newswire, Business Wire, GlobeNewswire and the company's domain, when the website has none from the last year (1 request); plus 1 request for leadership headlines |
+| SEC 8-K Item 5.02 | `data.sec.gov` + `www.sec.gov` (full mode), `efts.sec.gov` (light mode, or when the filing index doesn't reach back 3 years) | Director and officer departures and appointments; up to 8 filings read |
 | Have I Been Pwned | `haveibeenpwned.com` | Breaches of accounts from this domain (free breach list, no key) |
 | California AG | `oag.ca.gov` | Every data-breach notice filed with California since 2012 (one CSV request). Covers private companies of any size |
 | SEC 8-K Item 1.05 | `data.sec.gov` (full mode, no extra request), `efts.sec.gov` (light mode, one request) | Material cybersecurity incidents disclosed by public companies (required since Dec 2023) |
@@ -238,7 +243,8 @@ Turn it off for one run with `--no-audit`, or for good with
   the Team Cymru queries, which embed the target's IPs. To keep lookups
   off third-party infrastructure, point `RECON_DOH_URL` at a resolver you
   control. Every source is passive, and nothing touches the target's own
-  hosts.
+  hosts, unless you pass `--active`: then the homepage and newsroom are
+  fetched from the live site (the report and history say so).
 
 ## Breach history
 
@@ -296,6 +302,53 @@ Walmart, Amazon, IKEA; microsoft.com → Apple, Google, Adobe; tesla.com →
 Toyota, Volkswagen, Mercedes-Benz. Change the count with `LIMIT` in
 `recon/collectors/competitors.py`; skip it with `--skip competitors`.
 
+## Press releases
+
+The newest 3 releases, with headline, date, link and where each came from,
+under Business info. The company's own website comes first: the newsroom
+or RSS/Atom feed linked from its homepage (same domain or a subdomain),
+read from the Wayback Machine (or live with `--active`). Feeds are
+preferred; a newsroom page counts when it has schema.org articles or
+same-site headlines with a date next to them. Many corporate newsrooms
+build their list with JavaScript, so their archived page has no headlines.
+
+When the website has nothing from the last year, one Google News RSS
+request (no key) adds wire-service releases: PR Newswire, Business Wire,
+GlobeNewswire, and pages on the company's own domain. Only headlines that
+start with the company's name are kept, since "Acme Announces Deal With
+Verizon" is Acme's release, not Verizon's. Google links go through a
+news.google.com redirect.
+
+## Leadership Changes
+
+The section heading shows the month of the newest change, colored by age:
+
+| Color | Meaning |
+|---|---|
+| Red (white text) | A change within the last 12 months |
+| Yellow (black text) | Newest change 12–36 months ago |
+| Green (yellow text) | No change in 36 months, and at least one source was checked |
+| Gray | Not enough data: no SEC filings and no press releases to check |
+
+Changes come only from two places:
+
+- **SEC Form 8-K Item 5.02** (public companies): the required disclosure
+  for director and officer departures, elections and appointments. Item
+  5.02 also covers executive pay, so each filing's Item 5.02 text is read
+  and kept only if a sentence names an appointment, election,
+  resignation, retirement or departure together with a role (CEO, CFO,
+  director, board, …). Sentences about agreements or pay need a clear
+  appointment/departure verb. 8-K/A amendments are skipped; they usually
+  just add committee assignments. Full mode reads the filing list EDGAR
+  already returned; up to 8 filings are read, newest first.
+- **Press-release headlines** that pair a change verb (appoints, names,
+  resigns, retires, steps down, promotes, …) with a role, from the
+  releases above plus one Google News query with leadership terms.
+
+The heading gives the newest change's month; below it the 3 newest
+changes are listed with their date, the filing or headline sentence, and
+a link to the source.
+
 ## Report
 
 The report is one HTML file with inline CSS. It has no JS and loads no
@@ -317,6 +370,8 @@ recon/collectors/rdap.py      registrar / WHOIS
 recon/collectors/dns.py       DoH resolver, records, email posture
 recon/collectors/asn.py       IP -> ASN via Team Cymru
 recon/collectors/competitors.py  same-industry companies (Wikidata)
+recon/collectors/press.py     press releases: newsroom/feed, Google News wire search
+recon/collectors/leadership.py  leadership changes: 8-K Item 5.02 + release headlines
 recon/regulations.py          regulation rules + size bands (offline)
 recon/audit.py                request history: audit log records, read, summary
 recon/pipeline.py             runs collectors, merges into the report dict
@@ -343,6 +398,15 @@ The tests are fully offline and use synthetic fixtures for a fictional
 company.
 
 ## Known limitations
+
+- **Leadership changes are a keyword match.** A 5.02 filing that words an
+  appointment unusually can be missed, and a headline like "Acme Names New
+  Board Committee" can count. The summary sentence is shown so you can
+  judge. Private companies depend on press releases; a firm that never
+  issues them shows gray.
+- **Press releases from Google News** can lag or miss releases, and the
+  "starts with the company's name" filter drops releases titled with a
+  product name.
 
 - **Exact website match only.** If Wikidata lists a regional or path URL
   as the official website, or a different brand domain, the bare domain

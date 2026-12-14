@@ -52,15 +52,16 @@ _ORG_SUFFIX = re.compile(r"(Business|Service|Organization|Organisation|Company|S
 
 def collect(domain: str, contact: str | None = None,
             session: requests.Session | None = None) -> dict[str, Any]:
-    """Return {"source", "snapshot": {"timestamp","date","url"} | None, "site": {...} | None}.
-    No capture is "not found", not an error."""
+    """Return {"source", "snapshot": {"timestamp","date","url"} | None, "site": {...} | None,
+    "page", "page_url"}: page is the raw archived home page (press.py reads its
+    newsroom links). No capture is "not found", not an error."""
     warn_no_contact(contact)
     session = session or requests.Session()
     ua = user_agent(contact)
     out: dict[str, Any] = {
         "source": {"name": SOURCE_NAME, "url": "https://web.archive.org/",
                    "retrieved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
-        "snapshot": None, "site": None,
+        "snapshot": None, "site": None, "page": None, "page_url": None,
     }
     rows = get_json(session, CDX_URL, ua=ua, source=f"{SOURCE_NAME} index", params={
         "url": f"{domain}/", "output": "json", "limit": "-1",
@@ -76,6 +77,7 @@ def collect(domain: str, contact: str | None = None,
     out["snapshot"] = {"timestamp": ts, "date": f"{ts[:4]}-{ts[4:6]}-{ts[6:8]}",
                        "url": SNAPSHOT_URL.format(ts=ts, url=quote(original, safe=":/?=&%"))}
     out["site"] = parse_page(page, domain)
+    out["page"], out["page_url"] = page, original
     return out
 
 

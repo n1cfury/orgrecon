@@ -18,6 +18,9 @@ Report shape (what render.py consumes):
     "emails": {"status", "emails", "owners", "pattern", "total", "snapshot", "note"},
     "breach": {"status": red|yellow|green|unknown, "label", "events", "checked", ...},
   },
+  "press": {"status", "shown": [{"title","url","date","source"}], "origin", "newsroom", "captured", ...},
+  "leadership": {"status": red|yellow|green|unknown|skipped, "when", "events", "checked", ...},
+  "active": bool,                          # --active: the company's live site was read
   "all_failed": bool,
 }
 status values: "ok" | "unavailable" | "error" | "skipped"
@@ -32,17 +35,21 @@ import requests
 
 from recon import regulations
 from recon.collectors import (CollectorError, asn, breach, competitors, dns, edgar, edgar_profile,
-                              rdap, wayback, wikidata, wikipedia)
+                              leadership, press, rdap, wayback, wikidata, wikipedia)
+from recon.http import user_agent
 
-OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "competitors", "wayback", "breach", "rdap",
-                    "dns", "asn")
+OPTIONAL_SOURCES = ("wikidata", "sec", "wikipedia", "competitors", "wayback", "press",
+                    "leadership", "breach", "rdap", "dns", "asn")
 STALE_SNAPSHOT_DAYS = 730
 
 
 def build_report(domain: str, contact: str | None = None, skip: set[str] | None = None,
-                 session: requests.Session | None = None, light: bool = False) -> dict[str, Any]:
+                 session: requests.Session | None = None, light: bool = False,
+                 active: bool = False) -> dict[str, Any]:
     """light=True skips SEC EDGAR (~30 requests) and uses the Wikipedia
-    infobox (1 request) for people, headcount, and financials instead."""
+    infobox (1 request) for people, headcount, and financials instead.
+    active=True reads the company's live newsroom for press releases; it is
+    the only option that contacts the company's own servers."""
     skip = set(skip or ())
     user_skipped_sec = "sec" in skip
     if light:
@@ -55,7 +62,8 @@ def build_report(domain: str, contact: str | None = None, skip: set[str] | None 
         "sources": [], "warnings": [],
         "found": False, "wikidata_status": "skipped",
         "business": None, "financials": None, "other_matches": [],
-        "infosec": None, "all_failed": False,
+        "infosec": None, "press": None, "leadership": None, "active": active,
+        "all_failed": False,
     }
     attempted = failed = 0
 
@@ -100,10 +108,19 @@ def build_report(domain: str, contact: str | None = None, skip: set[str] | None 
             report["warnings"].append(f"Wayback Machine: newest homepage capture is from "
                                       f"{snap['date']}; website details may be out of date.")
 
-    # --- Breach history (HIBP by domain, CA AG by name, SEC by CIK) ------
     ctx = report.pop("_breach_ctx", None) or {}
     if site and site.get("jsonld"):      # a <title> tagline isn't a name to search on
         ctx.setdefault("names", []).extend([site.get("name"), site.get("alternate_name")])
+
+    # --- Press releases, then leadership changes (8-K 5.02 + releases) ----
+    names = _company_names(report, ctx, domain)
+    a, f = _press(report, domain, names, web, active, contact, skip, session)
+    attempted, failed = attempted + a, failed + f
+    a, f = _leadership(report, domain, names, ctx.get("cik"), contact, skip, session,
+                       use_sec=not user_skipped_sec, sec_index=ctx.get("sec_filings"))
+    attempted, failed = attempted + a, failed + f
+
+    # --- Breach history (HIBP by domain, CA AG by name, SEC by CIK) ------
     a, f, breach_out = _breach(report, domain, ctx, contact, skip, session,
                                sec_search=light and not user_skipped_sec)
     attempted, failed = attempted + a, failed + f
@@ -230,6 +247,7 @@ def _business(report: dict, rec: dict, contact, skip, session, light=False) -> t
     report["_breach_ctx"] = {
         "cik": sec.get("cik") or facts.get("cik"),
         "sec_events": sec.get("cyber_events"),          # None = SEC not read
+        "sec_filings": sec.get("filings"),
         "names": [rec["name"], rec.get("alternate_name"), (prof or {}).get("name"),
                   wp.get("legal_name")],
     }
@@ -274,6 +292,74 @@ def _competitors(report: dict, rec: dict, contact, skip, session) -> tuple[dict,
     report["sources"].append(res["source"])
     block["companies"] = res["competitors"]
     return block, 1, 0
+
+
+def _company_names(report: dict, ctx: dict, domain: str) -> list[str]:
+    """Names a company's own press releases would lead with: the brand from
+    the domain ("verizon") plus the names already found. Empty when nothing
+    identified the company, so a bare domain word isn't searched on its own."""
+    found = [n for n in ctx.get("names") or [] if n]
+    if not report["business"] or not found:
+        return []
+    out, seen = [], set()
+    for n in [wikidata.search_term(domain), *found]:
+        k = breach.norm_name(n)
+        if k and k not in seen:
+            seen.add(k)
+            out.append(n)
+    return out
+
+
+def _press(report: dict, domain: str, names: list[str], web: dict, active: bool,
+           contact, skip, session) -> tuple[int, int]:
+    if "press" in skip:
+        report["press"] = {"status": "skipped", "shown": [], "items": []}
+        return 0, 0
+    home = {"html": web.get("page"), "url": web.get("page_url")} if web.get("page") else None
+    res = press.collect(domain, names, home=home, active=active, contact=contact,
+                        session=session)
+    report["sources"] += res["sources"]
+    report["warnings"] += [f"{n} — press releases incomplete." for n in res["notes"]]
+    tried = bool(res["sources"] or res["notes"])
+    report["press"] = {**res, "status": "ok" if res["shown"] else "none" if tried else
+                       "unavailable", "names": names}
+    return (1, 1) if res["notes"] and not res["sources"] else (int(tried), 0)
+
+
+def _leadership(report: dict, domain: str, names: list[str], cik: str | None, contact,
+                skip, session, use_sec: bool, sec_index: list | None = None) -> tuple[int, int]:
+    if "leadership" in skip:
+        report["leadership"] = {"status": "skipped", "when": "skipped", "events": [],
+                                "checked": []}
+        return 0, 0
+    attempted = failed = 0
+    events: list[dict] = []
+    checked: list[str] = []
+    notes: list[str] = []
+    if cik and use_sec:
+        attempted += 1
+        try:
+            ev, notes = leadership.sec_changes(cik, contact, session, index=sec_index)
+            events += ev
+            checked.append(leadership.SEC_SOURCE)
+            report["sources"].append(leadership.source())
+        except CollectorError as exc:
+            failed += 1
+            report["warnings"].append(f"{exc} — leadership changes from SEC unavailable.")
+    releases = list((report["press"] or {}).get("items") or [])
+    if names:
+        attempted += 1
+        try:
+            releases += press.google_news(names, domain, session, user_agent(contact),
+                                          terms=leadership.GOOGLE_TERMS)
+        except CollectorError as exc:
+            failed += 1
+            report["warnings"].append(f"{exc} — leadership press releases unavailable.")
+    if releases:                     # the company's releases are covered: absence means something
+        checked.append("Press releases")
+    events += leadership.from_releases(releases)
+    report["leadership"] = {**leadership.assess(events, checked), "notes": notes}
+    return attempted, failed
 
 
 def _humanize(schema_type: str) -> str:
