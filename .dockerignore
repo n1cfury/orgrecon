@@ -13,3 +13,5 @@ venv/
 tests/
 out/
 reports/
+logo.svg
+tools/

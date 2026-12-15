@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.svg" alt="orgrecon logo: a pixel-art covered wagon titled Org Recon" width="480"></p>
+
 # orgrecon
 
 Give it a company domain. It writes a standalone HTML report with three
@@ -473,3 +475,7 @@ python orgrecon.py <domain> --light                # Wikipedia instead of SEC
 python orgrecon.py sony.com                        # non-US: locale-path match, Wikipedia fallback
 python orgrecon.py <domain> --skip wikidata        # InfoSec section only
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
